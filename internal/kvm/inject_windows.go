@@ -9,7 +9,12 @@ import (
 	"time"
 )
 
-const winLeaveRetryCooldownMs = 250
+const (
+	winLeaveRetryCooldownMs = 250
+	winIdleResyncMs         = 1000
+	winStuckWallMinPush     = 180.0
+	winStuckWallMinMs       = 450
+)
 
 type winInjector struct {
 	mu              sync.Mutex
@@ -201,8 +206,8 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		sdy := float64(ev.DY) * scale
 
 		cx, cy, ok := getPos()
-		if ok && (!in.posInitialized || now-in.lastInjectMs >= 250) {
-			// Resync virtual position after idle (e.g. local physical mouse moved) while preserving sub-pixel motion during active moves.
+		if ok && (!in.posInitialized || now-in.lastInjectMs >= winIdleResyncMs) {
+			// Resync virtual position only after a genuine idle pause so high-CPU SendInput lag never snaps vx/vy backward.
 			in.vx = float64(cx)
 			in.vy = float64(cy)
 			in.posInitialized = true
@@ -261,7 +266,7 @@ func (in *winInjector) Inject(ev InputEvent) error {
 						in.stuckPush = 0
 						in.stuckStartMs = 0
 					} else {
-						if in.lastCursorValid && movedOutward(outEdge, in.lastCX, in.lastCY, cx, cy) {
+						if in.lastCursorValid && (cx != in.lastCX || cy != in.lastCY || movedOutward(outEdge, in.lastCX, in.lastCY, cx, cy)) {
 							in.stuckEdge = EdgeNone
 							in.stuckPush = 0
 							in.stuckStartMs = 0
@@ -274,7 +279,7 @@ func (in *winInjector) Inject(ev InputEvent) error {
 								in.stuckStartMs = now
 							}
 							in.stuckPush += outMag
-							if in.stuckPush >= 80 && now-in.stuckStartMs >= 150 && in.onLeave != nil {
+							if in.stuckPush >= winStuckWallMinPush && now-in.stuckStartMs >= winStuckWallMinMs && in.onLeave != nil {
 								fireLeave = true
 								retEdge = outEdge
 								leavePos = b.EdgeNormPos(retEdge, cx, cy)

@@ -97,6 +97,7 @@ type Agent struct {
 	closeOnce     sync.Once
 
 	injector  kvm.Injector
+	inputQ    *slaveInputQueue
 	clipboard kvm.Clipboard
 	tlsLn     net.Listener
 	resp      *discovery.Responder
@@ -275,6 +276,9 @@ func (a *Agent) Start(ctx context.Context) error {
 		srv.Start()
 	}
 
+	a.inputQ = newSlaveInputQueue(a.injector)
+	a.inputQ.Start(ctx)
+
 	go a.acceptMasters(ctx)
 	go func() {
 		select {
@@ -321,6 +325,9 @@ func (a *Agent) Close() {
 		}
 		if sess != nil {
 			sess.Close(errors.New("slave shutting down"))
+		}
+		if a.inputQ != nil {
+			a.inputQ.Close()
 		}
 		_ = a.injector.Stop()
 	})
@@ -626,7 +633,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			a.activeEnterSeq = msg.Seq
 			a.mu.Unlock()
 			leaveEdges := parseLeaveEdges(msg.LeaveEdges, msg.ReturnEdge)
-			_ = a.injector.Enter(kvm.EnterParams{
+			p := kvm.EnterParams{
 				EntryEdge:    kvm.ParseEdge(msg.Edge),
 				NormPos:      msg.Pos,
 				LeaveEdges:   leaveEdges,
@@ -634,23 +641,41 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 				MouseScale:   msg.MouseScale,
 				ScrollScale:  msg.ScrollScale,
 				InvertScroll: msg.InvertScroll,
-			})
+			}
+			if a.inputQ != nil {
+				a.inputQ.EnqueueEnter(p)
+			} else {
+				_ = a.injector.Enter(p)
+			}
 		},
 		OnInputConfig: func(msg proto.InputConfigMsg) {
 			leaveEdges := parseLeaveEdges(msg.LeaveEdges, "")
-			_ = a.injector.UpdateConfig(kvm.InjectorConfig{
+			cfg := kvm.InjectorConfig{
 				LeaveEdges:   leaveEdges,
 				SwapCmdCtrl:  msg.SwapCmdCtrl,
 				MouseScale:   msg.MouseScale,
 				ScrollScale:  msg.ScrollScale,
 				InvertScroll: msg.InvertScroll,
-			})
+			}
+			if a.inputQ != nil {
+				a.inputQ.EnqueueConfig(cfg)
+			} else {
+				_ = a.injector.UpdateConfig(cfg)
+			}
 		},
 		OnInput: func(ev kvm.InputEvent) {
-			_ = a.injector.Inject(ev)
+			if a.inputQ != nil {
+				a.inputQ.EnqueueInput(ev)
+			} else {
+				_ = a.injector.Inject(ev)
+			}
 		},
 		OnReleaseAll: func() {
-			_ = a.injector.ReleaseAll()
+			if a.inputQ != nil {
+				a.inputQ.EnqueueReleaseAll()
+			} else {
+				_ = a.injector.ReleaseAll()
+			}
 		},
 		OnClipboard: func(text string) {
 			if clipSync {
@@ -692,6 +717,9 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	a.mu.Unlock()
 
 	if prevSess != nil {
+		if a.inputQ != nil {
+			a.inputQ.ClearMoves()
+		}
 		prevSess.Close(errors.New("replaced by new master session"))
 	}
 
@@ -712,7 +740,12 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	}
 	a.mu.Unlock()
 	if isCurrent {
-		_ = a.injector.ReleaseAll()
+		if a.inputQ != nil {
+			a.inputQ.ClearMoves()
+			a.inputQ.EnqueueReleaseAll()
+		} else {
+			_ = a.injector.ReleaseAll()
+		}
 	}
 	a.logger.Printf("master %q disconnected: %v", trusted.Name, sess.Err())
 }

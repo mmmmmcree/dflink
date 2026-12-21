@@ -17,6 +17,7 @@ import (
 	"dflink/internal/discovery"
 	"dflink/internal/ipc"
 	"dflink/internal/master"
+	"dflink/internal/priority"
 	"dflink/internal/proto"
 	"dflink/internal/selfinstall"
 	"dflink/internal/selfupdate"
@@ -370,6 +371,7 @@ func cmdMaster(args []string) error {
 				return err
 			}
 		}
+		priority.Boost()
 		d, err := master.New(master.Options{ConfigDir: dir, Headless: *headless})
 		if err != nil {
 			return err
@@ -417,6 +419,7 @@ func cmdSlave(args []string) error {
 				return err
 			}
 		}
+		priority.Boost()
 		a, err := slave.New(slave.Options{ConfigDir: dir})
 		if err != nil {
 			return err

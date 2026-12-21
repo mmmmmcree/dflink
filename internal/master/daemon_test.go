@@ -652,6 +652,97 @@ func TestAutoCoordScaleAndLiveMouseScaleUpdate(t *testing.T) {
 	}, "expected live updated mouse_scale=0.7")
 }
 
+type laggingInjector struct {
+	*kvm.MockInjector
+	delay time.Duration
+}
+
+func (l *laggingInjector) Inject(ev kvm.InputEvent) error {
+	if ev.Type == kvm.InputMouseMoveRel {
+		time.Sleep(l.delay)
+	}
+	return l.MockInjector.Inject(ev)
+}
+
+func TestEscapeDropsBacklogAndReentersCleanlyUnderSlowSlave(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveDir := t.TempDir()
+	scfg, err := config.LoadSlaveConfig(slaveDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scfg.Name = "slave-busy"
+	scfg.ListenAddr = "127.0.0.1:0"
+	if err := config.SaveSlaveConfig(slaveDir, scfg); err != nil {
+		t.Fatal(err)
+	}
+	baseInj := kvm.NewMockInjector(1920, 1080)
+	s, err := slave.New(slave.Options{
+		ConfigDir:           slaveDir,
+		DisableIPC:          true,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		PingInterval:        100 * time.Millisecond,
+		PongTimeout:         1 * time.Second,
+		Logger:              log.New(io.Discard, "", 0),
+		Injector:            &laggingInjector{MockInjector: baseInj, delay: 15 * time.Millisecond},
+		Clipboard:           &kvm.MockClipboard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), "")
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pResp := s.StartPairingWindow(2 * time.Minute)
+	if _, err := m.Pair(ctx, pResp.Token, s.ControlAddr(), "right", "busy", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.FocusPeer("busy"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "busy"
+	}, "focus active on busy")
+
+	// Flood 300 moves while Slave lags 15ms per move (4.5s uncoalesced!).
+	for i := 0; i < 300; i++ {
+		mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputMouseMoveRel, DX: 10, DY: 0}})
+	}
+
+	// Emergency Escape must restore local focus almost immediately (<200ms).
+	start := time.Now()
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEscape})
+	waitForCondition(t, 200*time.Millisecond, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local"
+	}, "escape returns local immediately under slave load")
+	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		t.Fatalf("escape took too long (%v)", elapsed)
+	}
+
+	// Re-enter cleanly and verify stale backlog did NOT replay as dozens of separate moves.
+	baseInj.ClearEvents()
+	if err := m.FocusPeer("busy"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 500*time.Millisecond, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "busy"
+	}, "re-enter busy cleanly")
+	time.Sleep(80 * time.Millisecond)
+	if got := len(baseInj.Events()); got > 2 {
+		t.Fatalf("expected stale pre-Escape moves to be coalesced/dropped, got %d events after re-enter", got)
+	}
+}
+
 func TestSlowClipboardDoesNotBlockLeave(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

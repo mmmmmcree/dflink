@@ -11,6 +11,14 @@ import (
 	"dflink/internal/tunnel"
 )
 
+const maxQueuedMasterEvents = 2048
+
+type routerPendingEvent struct {
+	peerID string
+	seq    uint64
+	ev     kvm.InputEvent
+}
+
 // Router routes Master's captured mouse/keyboard/clipboard events either locally
 // or to the currently focused remote Slave peer.
 type Router struct {
@@ -25,17 +33,38 @@ type Router struct {
 	activeEnterSeq uint64
 	captureReady   bool
 	captureErr     string
+
+	sendMu     sync.Mutex
+	sendNotify chan struct{}
+	sendEvents []routerPendingEvent
+	sendPeerID string
+	sendSeq    uint64
+	hasMove    bool
+	moveDX     int
+	moveDY     int
+	startOnce  sync.Once
+	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 func newRouter(d *Daemon, cap kvm.Capturer, clip kvm.Clipboard) *Router {
 	return &Router{
-		daemon:    d,
-		capturer:  cap,
-		clipboard: clip,
+		daemon:     d,
+		capturer:   cap,
+		clipboard:  clip,
+		sendNotify: make(chan struct{}, 1),
+		stopCh:     make(chan struct{}),
 	}
 }
 
+func (r *Router) ensureSenderStarted() {
+	r.startOnce.Do(func() {
+		go r.inputSendLoop()
+	})
+}
+
 func (r *Router) start(ctx context.Context) {
+	r.ensureSenderStarted()
 	if r.capturer == nil {
 		return
 	}
@@ -55,8 +84,145 @@ func (r *Router) start(ctx context.Context) {
 
 func (r *Router) stop() {
 	_ = r.returnToLocal(kvm.EdgeNone, 0.5)
+	r.stopOnce.Do(func() { close(r.stopCh) })
 	if r.capturer != nil {
 		_ = r.capturer.Stop()
+	}
+}
+
+func (r *Router) clearPendingInput() {
+	r.sendMu.Lock()
+	r.sendEvents = nil
+	r.sendPeerID = ""
+	r.sendSeq = 0
+	r.hasMove = false
+	r.moveDX = 0
+	r.moveDY = 0
+	r.sendMu.Unlock()
+}
+
+func (r *Router) flushPendingMoveLocked() {
+	if !r.hasMove {
+		return
+	}
+	dx, dy := r.moveDX, r.moveDY
+	pid, seq := r.sendPeerID, r.sendSeq
+	r.hasMove = false
+	r.moveDX = 0
+	r.moveDY = 0
+	if dx == 0 && dy == 0 || pid == "" {
+		return
+	}
+	if len(r.sendEvents) < maxQueuedMasterEvents {
+		r.sendEvents = append(r.sendEvents, routerPendingEvent{
+			peerID: pid,
+			seq:    seq,
+			ev: kvm.InputEvent{
+				Type: kvm.InputMouseMoveRel,
+				DX:   kvm.ClampInt16(dx),
+				DY:   kvm.ClampInt16(dy),
+			},
+		})
+	}
+}
+
+func (r *Router) enqueueRemoteInput(peerID string, seq uint64, ev kvm.InputEvent) {
+	r.ensureSenderStarted()
+	r.sendMu.Lock()
+	if r.sendPeerID != peerID || r.sendSeq != seq {
+		r.sendEvents = nil
+		r.hasMove = false
+		r.moveDX = 0
+		r.moveDY = 0
+		r.sendPeerID = peerID
+		r.sendSeq = seq
+	}
+	if ev.Type == kvm.InputMouseMoveRel {
+		r.moveDX += int(ev.DX)
+		r.moveDY += int(ev.DY)
+		r.hasMove = true
+	} else {
+		r.flushPendingMoveLocked()
+		if len(r.sendEvents) < maxQueuedMasterEvents {
+			r.sendEvents = append(r.sendEvents, routerPendingEvent{
+				peerID: peerID,
+				seq:    seq,
+				ev:     ev,
+			})
+		}
+	}
+	r.sendMu.Unlock()
+	select {
+	case r.sendNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Router) popPendingInput() (routerPendingEvent, bool) {
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
+	if len(r.sendEvents) > 0 {
+		it := r.sendEvents[0]
+		r.sendEvents[0] = routerPendingEvent{}
+		r.sendEvents = r.sendEvents[1:]
+		if len(r.sendEvents) == 0 {
+			r.sendEvents = nil
+		}
+		return it, true
+	}
+	if r.hasMove && r.sendPeerID != "" {
+		dx, dy := r.moveDX, r.moveDY
+		pid, seq := r.sendPeerID, r.sendSeq
+		r.hasMove = false
+		r.moveDX = 0
+		r.moveDY = 0
+		if dx != 0 || dy != 0 {
+			return routerPendingEvent{
+				peerID: pid,
+				seq:    seq,
+				ev: kvm.InputEvent{
+					Type: kvm.InputMouseMoveRel,
+					DX:   kvm.ClampInt16(dx),
+					DY:   kvm.ClampInt16(dy),
+				},
+			}, true
+		}
+	}
+	return routerPendingEvent{}, false
+}
+
+func (r *Router) inputSendLoop() {
+	for {
+		for {
+			select {
+			case <-r.stopCh:
+				return
+			default:
+			}
+			it, ok := r.popPendingInput()
+			if !ok {
+				break
+			}
+			r.mu.Lock()
+			stillActive := r.activePeerID == it.peerID && r.activeEnterSeq == it.seq
+			r.mu.Unlock()
+			if !stillActive {
+				continue
+			}
+			pc := r.daemon.getController(it.peerID)
+			if pc == nil {
+				_ = r.returnToLocalIfMatch(it.peerID, it.seq, kvm.EdgeNone, 0.5)
+				continue
+			}
+			if err := pc.sendInput(it.ev); err != nil {
+				_ = r.returnToLocalIfMatch(it.peerID, it.seq, kvm.EdgeNone, 0.5)
+			}
+		}
+		select {
+		case <-r.stopCh:
+			return
+		case <-r.sendNotify:
+		}
 	}
 }
 
@@ -91,18 +257,12 @@ func (r *Router) onCaptureEvent(ev kvm.CaptureEvent) {
 	case kvm.CaptureInput:
 		r.mu.Lock()
 		pid := r.activePeerID
+		seq := r.activeEnterSeq
 		r.mu.Unlock()
 		if pid == "" {
 			return
 		}
-		pc := r.daemon.getController(pid)
-		if pc == nil {
-			_ = r.returnToLocal(kvm.EdgeNone, 0.5)
-			return
-		}
-		if err := pc.sendInput(ev.Input); err != nil {
-			_ = r.returnToLocal(kvm.EdgeNone, 0.5)
-		}
+		r.enqueueRemoteInput(pid, seq, ev.Input)
 	}
 }
 
@@ -162,6 +322,7 @@ func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64)
 	if slaveEdge == kvm.EdgeNone {
 		slaveEdge = kvm.EdgeLeft
 	}
+	r.clearPendingInput()
 	r.mu.Lock()
 	r.enterSeq++
 	seq := r.enterSeq
@@ -228,6 +389,7 @@ func (r *Router) switchPeerToPeer(fromPeerID string, expectedSeq uint64, toPeerI
 	if entryEdge == kvm.EdgeNone {
 		entryEdge = kvm.EdgeLeft
 	}
+	r.clearPendingInput()
 	r.mu.Lock()
 	r.enterSeq++
 	newSeq := r.enterSeq
@@ -306,6 +468,7 @@ func (r *Router) returnToLocalIfMatch(expectedPeerID string, expectedSeq uint64,
 	r.activePeerID = ""
 	r.activeEnterSeq = 0
 	r.mu.Unlock()
+	r.clearPendingInput()
 
 	// Restore local capture and cursor visibility FIRST so a stalled TCP write can never trap focus.
 	if r.capturer != nil {

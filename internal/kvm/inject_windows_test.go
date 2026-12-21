@@ -93,6 +93,9 @@ func TestWinInjectorEscapesWhenCursorPosUnavailable(t *testing.T) {
 		}
 	})
 	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	in.mu.Lock()
+	in.vx, in.vy = 400, 500
+	in.mu.Unlock()
 	*now += winReturnCooldownMs
 
 	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -20, DY: 0})
@@ -119,6 +122,9 @@ func TestWinInjectorEscapesWhenUIPIBlocksSendInput(t *testing.T) {
 		}
 	})
 	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	in.mu.Lock()
+	in.vx, in.vy = 400, 500
+	in.mu.Unlock()
 	*now += winReturnCooldownMs
 
 	// First move records cursor position and adds outward push (30 < 40).
@@ -165,12 +171,47 @@ func TestWinInjectorEscapesWhenCursorClampedAtAsymmetricWall(t *testing.T) {
 
 	// Now simulate cursor clamped at an internal asymmetric monitor wall (cx stops changing).
 	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -25, DY: 0}) // primes lastCX/CY
-	for i := 0; i < 4; i++ {
-		*now += 60
+	for i := 0; i < 8; i++ {
+		*now += 70
 		_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -25, DY: 0})
 	}
 	if leaves != 1 {
 		t.Fatalf("expected leave when cursor clamped at wall on sustained outward push, got %d", leaves)
+	}
+}
+
+func TestWinInjectorDoesNotSnapBackOrFalseLeaveUnderCPULag(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	// Simulate OS GetCursorPos lagging behind at x=900 during a 350ms CPU stutter.
+	in, now := newFakeWinInjector(bounds, 1000,
+		func() (int, int, bool) { return 900, 500, true },
+		func([]winInput) uint32 { return 1 },
+	)
+
+	var leaves int
+	_ = in.Start(context.Background(), func(Edge, float64) { leaves++ })
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	in.mu.Lock()
+	in.vx, in.vy = 1000, 500
+	in.mu.Unlock()
+
+	// 350ms lag is below winIdleResyncMs (1000ms): vx must advance to 1020, NOT snap back to 920!
+	*now += 350
+	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: 20, DY: 0})
+	in.mu.Lock()
+	vx := in.vx
+	in.mu.Unlock()
+	if math.Abs(vx-1020) > 1e-6 {
+		t.Fatalf("expected vx=1020 without backward snap under CPU lag, got %v", vx)
+	}
+
+	// Short 200ms leftward burst with stagnant cursor must NOT false-trigger stuck-wall leave.
+	*now += 200
+	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -60, DY: 0})
+	*now += 100
+	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -60, DY: 0})
+	if leaves != 0 {
+		t.Fatalf("expected no false stuck-wall leave during brief CPU lag, got %d", leaves)
 	}
 }
 

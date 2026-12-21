@@ -273,6 +273,7 @@ import (
 const (
 	macReturnCooldownMs     = 300
 	macLeaveRetryCooldownMs = 250
+	macIdleResyncMs         = 1000
 	macEdgeWarpInset        = 16
 
 	macDevLCtrlMask  = 0x0001
@@ -754,7 +755,7 @@ func (m *macInjector) Inject(ev InputEvent) error {
 			m.boundsUpdatedMs = now
 		}
 		b := m.bounds
-		if now-m.lastInjectMs >= 250 {
+		if now-m.lastInjectMs >= macIdleResyncMs {
 			var gx, gy C.double
 			if C.getMacCursorPos(&gx, &gy) != 0 {
 				m.vx = ClampFloat(float64(gx), float64(b.X), float64(b.X+maxInt(b.W-1, 0)))
