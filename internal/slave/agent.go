@@ -1,0 +1,740 @@
+package slave
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"dflink/internal/config"
+	"dflink/internal/crypto"
+	"dflink/internal/discovery"
+	"dflink/internal/ipc"
+	"dflink/internal/kvm"
+	"dflink/internal/proto"
+	"dflink/internal/tunnel"
+)
+
+const (
+	maxPreAuthConns   = 32
+	maxPreAuthPayload = 16 << 10 // 16 KiB cap for HELLO / PAIR_REQ
+	maxPairFailures   = 5
+)
+
+// Options configures a Slave Agent (supports injecting mocks for testing).
+type Options struct {
+	ConfigDir           string
+	Injector            kvm.Injector
+	Clipboard           kvm.Clipboard
+	DiscoveryListenAddr string
+	DisableIPC          bool
+	PingInterval        time.Duration
+	PongTimeout         time.Duration
+	Logger              *log.Logger
+}
+
+// StatusSnapshot is returned by GET /v1/status on the Slave IPC server.
+type StatusSnapshot struct {
+	NodeID          string                 `json:"node_id"`
+	Name            string                 `json:"name"`
+	OS              string                 `json:"os"`
+	Fingerprint     string                 `json:"fingerprint"`
+	ListenAddr      string                 `json:"listen_addr"`
+	ControlPort     int                    `json:"control_port"`
+	DiscoveryPort   int                    `json:"discovery_port"`
+	ScreenWidth     int                    `json:"screen_width"`
+	ScreenHeight    int                    `json:"screen_height"`
+	InputReady      bool                   `json:"input_ready"`
+	InputError      string                 `json:"input_error,omitempty"`
+	MasterConnected bool                   `json:"master_connected"`
+	ConnectedMaster string                 `json:"connected_master,omitempty"`
+	PairingActive   bool                   `json:"pairing_active"`
+	PairingExpires  string                 `json:"pairing_expires,omitempty"`
+	TrustedMasters  []config.TrustedMaster `json:"trusted_masters"`
+}
+
+// PairStartResponse is returned by POST /v1/pair/start.
+type PairStartResponse struct {
+	Token   string `json:"token"`
+	Expires string `json:"expires"`
+}
+
+// Agent runs the standalone headless Slave background service.
+type Agent struct {
+	configDir string
+	opts      Options
+	logger    *log.Logger
+	id        *crypto.Identity
+
+	mu             sync.Mutex
+	cfg            *config.SlaveConfig
+	pairToken      string
+	pairExpiry     time.Time
+	pairFailures   int
+	activeSess     *tunnel.Session
+	activeMasterID string
+	inputReady     bool
+	inputErr       string
+	closed         bool
+
+	resetMu       sync.Mutex
+	leaveInFlight atomic.Bool
+	preAuthSem    chan struct{}
+	closedCh      chan struct{}
+	closeOnce     sync.Once
+
+	injector  kvm.Injector
+	clipboard kvm.Clipboard
+	tlsLn     net.Listener
+	resp      *discovery.Responder
+	ipcSrv    *ipc.Server
+
+	controlPort int
+}
+
+// New initializes a standalone Slave Agent from configDir.
+func New(opts Options) (*Agent, error) {
+	cfgDir, err := config.DefaultConfigDir(opts.ConfigDir)
+	if err != nil {
+		return nil, err
+	}
+	id, err := crypto.LoadOrCreateIdentity(cfgDir)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := config.LoadSlaveConfig(cfgDir)
+	if err != nil {
+		return nil, err
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.New(os.Stdout, "[dflink-slave] ", log.LstdFlags)
+	}
+	inj := opts.Injector
+	if inj == nil {
+		inj = kvm.NewInjector(cfg.ScreenWidth, cfg.ScreenHeight)
+	}
+	clip := opts.Clipboard
+	if clip == nil {
+		clip = kvm.NewClipboard()
+	}
+	return &Agent{
+		configDir:  cfgDir,
+		opts:       opts,
+		logger:     logger,
+		id:         id,
+		cfg:        cfg,
+		injector:   inj,
+		clipboard:  clip,
+		preAuthSem: make(chan struct{}, maxPreAuthConns),
+		closedCh:   make(chan struct{}),
+	}, nil
+}
+
+// Identity returns the slave's cryptographic identity.
+func (a *Agent) Identity() *crypto.Identity {
+	return a.id
+}
+
+// ControlAddr returns the bound TLS listener address.
+func (a *Agent) ControlAddr() string {
+	if a.tlsLn == nil {
+		return ""
+	}
+	return a.tlsLn.Addr().String()
+}
+
+// ControlPort returns the bound TLS listener port.
+func (a *Agent) ControlPort() int {
+	return a.controlPort
+}
+
+// DiscoveryAddr returns the bound UDP discovery address.
+func (a *Agent) DiscoveryAddr() string {
+	if a.resp == nil || a.resp.Addr() == nil {
+		return ""
+	}
+	return a.resp.Addr().String()
+}
+
+// StartPairingWindow enables a single-use pairing window for ttl and returns the token.
+func (a *Agent) StartPairingWindow(ttl time.Duration) PairStartResponse {
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	tok := crypto.GeneratePairToken()
+	exp := time.Now().Add(ttl)
+	a.mu.Lock()
+	a.pairToken = tok
+	a.pairExpiry = exp
+	a.pairFailures = 0
+	a.mu.Unlock()
+	a.logger.Printf("pairing window opened until %s", exp.Format(time.RFC3339))
+	return PairStartResponse{
+		Token:   tok,
+		Expires: exp.Format(time.RFC3339),
+	}
+}
+
+// ActivePairToken returns the pairing token if the window is currently open, else "".
+func (a *Agent) ActivePairToken() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pairToken == "" || time.Now().After(a.pairExpiry) {
+		a.pairToken = ""
+		return ""
+	}
+	return a.pairToken
+}
+
+func localHostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(h)
+}
+
+// Start binds listeners (TLS control, UDP discovery, IPC) and starts the native input injector.
+func (a *Agent) Start(ctx context.Context) error {
+	if err := a.injector.Start(ctx, a.onLocalLeave); err != nil {
+		a.mu.Lock()
+		a.inputReady = false
+		a.inputErr = err.Error()
+		a.mu.Unlock()
+		a.logger.Printf("warning: input injector not ready (pairing/status still available): %v", err)
+	} else {
+		a.mu.Lock()
+		a.inputReady = true
+		a.inputErr = ""
+		a.mu.Unlock()
+	}
+
+	a.mu.Lock()
+	listenAddr := a.cfg.ListenAddr
+	discPort := a.cfg.DiscoveryPort
+	a.mu.Unlock()
+
+	tlsLn, err := tls.Listen("tcp", listenAddr, crypto.SlaveTLSConfig(a.id))
+	if err != nil {
+		_ = a.injector.Stop()
+		return fmt.Errorf("listen slave control %s: %w", listenAddr, err)
+	}
+	a.tlsLn = tlsLn
+	a.controlPort = tlsLn.Addr().(*net.TCPAddr).Port
+
+	discListen := a.opts.DiscoveryListenAddr
+	if discListen == "" {
+		discListen = fmt.Sprintf("0.0.0.0:%d", discPort)
+	}
+	a.resp = discovery.NewResponder(discovery.ResponderConfig{
+		Identity:    a.id,
+		ListenAddr:  discListen,
+		ControlPort: a.controlPort,
+		GetMeta: func() (string, string) {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return a.cfg.Name, runtime.GOOS
+		},
+		GetMasters: func() []config.TrustedMaster {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return append([]config.TrustedMaster(nil), a.cfg.TrustedMasters...)
+		},
+		GetPairToken: a.ActivePairToken,
+	})
+	if err := a.resp.Start(ctx); err != nil {
+		a.logger.Printf("warning: UDP discovery disabled on %s: %v", discListen, err)
+	}
+
+	if !a.opts.DisableIPC {
+		a.mu.Lock()
+		ipcPort := a.cfg.IPCPort
+		a.mu.Unlock()
+		srv, err := ipc.NewServer(a.configDir, "slave", ipcPort, a.ipcMux())
+		if err != nil {
+			_ = a.resp.Close()
+			_ = a.tlsLn.Close()
+			_ = a.injector.Stop()
+			return err
+		}
+		a.ipcSrv = srv
+		srv.Start()
+	}
+
+	go a.acceptMasters(ctx)
+	go func() {
+		select {
+		case <-ctx.Done():
+			a.Close()
+		case <-a.closedCh:
+		}
+	}()
+
+	b := a.injector.ScreenBounds()
+	a.logger.Printf("listening control=%s os=%s screen=%dx%d input_ready=%v node_id=%s",
+		a.tlsLn.Addr(), runtime.GOOS, b.W, b.H, a.isInputReady(), a.id.NodeID)
+	return nil
+}
+
+// Run starts the agent, blocks until ctx cancels, and synchronously shuts down cleanly.
+func (a *Agent) Run(ctx context.Context) error {
+	if err := a.Start(ctx); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	a.Close()
+	return nil
+}
+
+// Close stops listeners, active session, injector, and IPC idempotently.
+func (a *Agent) Close() {
+	a.closeOnce.Do(func() {
+		a.mu.Lock()
+		a.closed = true
+		sess := a.activeSess
+		a.activeSess = nil
+		a.mu.Unlock()
+		close(a.closedCh)
+
+		if a.tlsLn != nil {
+			_ = a.tlsLn.Close()
+		}
+		if a.resp != nil {
+			_ = a.resp.Close()
+		}
+		if a.ipcSrv != nil {
+			_ = a.ipcSrv.Close()
+		}
+		if sess != nil {
+			sess.Close(errors.New("slave shutting down"))
+		}
+		_ = a.injector.Stop()
+	})
+}
+
+// Status returns a snapshot of the slave state.
+func (a *Agent) Status() StatusSnapshot {
+	b := a.injector.ScreenBounds()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	pairActive := a.pairToken != "" && time.Now().Before(a.pairExpiry)
+	pairExp := ""
+	if pairActive {
+		pairExp = a.pairExpiry.Format(time.RFC3339)
+	}
+	return StatusSnapshot{
+		NodeID:          a.id.NodeID,
+		Name:            a.cfg.Name,
+		OS:              runtime.GOOS,
+		Fingerprint:     a.id.Fingerprint,
+		ListenAddr:      a.cfg.ListenAddr,
+		ControlPort:     a.controlPort,
+		DiscoveryPort:   a.cfg.DiscoveryPort,
+		ScreenWidth:     b.W,
+		ScreenHeight:    b.H,
+		InputReady:      a.inputReady,
+		InputError:      a.inputErr,
+		MasterConnected: a.activeSess != nil && !a.activeSess.IsClosed(),
+		ConnectedMaster: a.activeMasterID,
+		PairingActive:   pairActive,
+		PairingExpires:  pairExp,
+		TrustedMasters:  append([]config.TrustedMaster(nil), a.cfg.TrustedMasters...),
+	}
+}
+
+// TrustMaster adds or updates a trusted master offline and persists slave.json.
+func (a *Agent) TrustMaster(m config.TrustedMaster) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	old := append([]config.TrustedMaster(nil), a.cfg.TrustedMasters...)
+	a.cfg.UpsertTrustedMaster(m)
+	if err := config.SaveSlaveConfig(a.configDir, a.cfg); err != nil {
+		a.cfg.TrustedMasters = old
+		return err
+	}
+	return nil
+}
+
+func (a *Agent) isInputReady() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inputReady
+}
+
+// onLocalLeave dispatches asynchronously so the tunnel read loop never deadlocks on clipboard/TLS write.
+func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
+	if !a.leaveInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.leaveInFlight.Store(false)
+		a.mu.Lock()
+		sess := a.activeSess
+		clipSync := a.cfg.ClipboardSync
+		a.mu.Unlock()
+
+		_ = a.injector.ReleaseAll()
+		if sess == nil || sess.IsClosed() {
+			return
+		}
+		if clipSync {
+			if text, err := a.clipboard.ReadText(); err == nil && text != "" {
+				_ = sess.SendClipboard(text)
+			}
+		}
+		_ = sess.SendLeave(proto.LeaveMsg{Edge: string(edge), Pos: normPos})
+	}()
+}
+
+func (a *Agent) acceptMasters(ctx context.Context) {
+	for {
+		conn, err := a.tlsLn.Accept()
+		if err != nil {
+			select {
+			case <-a.closedCh:
+				return
+			case <-ctx.Done():
+				return
+			default:
+			}
+			// Retry transient accept errors instead of permanently killing the listener loop.
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		select {
+		case a.preAuthSem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-a.preAuthSem }()
+				a.handleMasterConn(ctx, c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func (a *Agent) handleMasterConn(ctx context.Context, rawConn net.Conn) {
+	tc, ok := rawConn.(*tls.Conn)
+	if !ok {
+		_ = rawConn.Close()
+		return
+	}
+	crypto.SetTCPNoDelay(tc.NetConn())
+	hctx, hcancel := context.WithTimeout(ctx, 8*time.Second)
+	err := tc.HandshakeContext(hctx)
+	hcancel()
+	if err != nil {
+		_ = tc.Close()
+		return
+	}
+	pubB64, nodeID, fp, err := crypto.PeerCertInfo(tc)
+	if err != nil {
+		_ = tc.Close()
+		return
+	}
+
+	_ = tc.SetReadDeadline(time.Now().Add(8 * time.Second))
+	typ, payload, err := proto.ReadFrameLimit(tc, maxPreAuthPayload)
+	if err != nil {
+		_ = tc.Close()
+		return
+	}
+
+	switch typ {
+	case proto.FramePairReq:
+		a.handlePairing(tc, pubB64, nodeID, fp, payload)
+	case proto.FrameHello:
+		a.handleTrustedSession(ctx, tc, nodeID, fp, payload)
+	default:
+		_ = tc.Close()
+	}
+}
+
+func (a *Agent) handlePairing(tc *tls.Conn, pubB64, masterNodeID, masterFP string, payload []byte) {
+	defer tc.Close()
+	var req proto.PairReqMsg
+	if err := proto.UnmarshalJSON(payload, &req); err != nil {
+		_ = proto.WriteJSON(tc, proto.FramePairAck, proto.PairAckMsg{OK: false, Error: "invalid pair request"})
+		return
+	}
+
+	tok := a.ActivePairToken()
+	if tok == "" {
+		_ = proto.WriteJSON(tc, proto.FramePairAck, proto.PairAckMsg{OK: false, Error: "pairing window is not open"})
+		return
+	}
+
+	ekm, err := crypto.ExportPairChannelBinding(tc)
+	if err != nil {
+		_ = proto.WriteJSON(tc, proto.FramePairAck, proto.PairAckMsg{OK: false, Error: "channel binding failed"})
+		return
+	}
+	wantMAC := crypto.ComputePairMAC(tok, "master", ekm, masterFP, a.id.Fingerprint)
+	gotMAC, err := hex.DecodeString(strings.TrimSpace(req.MAC))
+	if err != nil || !crypto.EqualMAC(wantMAC, gotMAC) {
+		a.mu.Lock()
+		if a.pairToken == tok {
+			a.pairFailures++
+			if a.pairFailures >= maxPairFailures {
+				a.pairToken = ""
+				a.pairExpiry = time.Time{}
+				a.logger.Printf("pairing window locked after %d failed attempts", maxPairFailures)
+			}
+		}
+		a.mu.Unlock()
+		a.logger.Printf("rejected pairing attempt from %s (bad token)", tc.RemoteAddr())
+		_ = proto.WriteJSON(tc, proto.FramePairAck, proto.PairAckMsg{OK: false, Error: "invalid pairing token"})
+		return
+	}
+
+	// Re-validate active token atomically to prevent concurrent reuse or wiping a rotated token.
+	a.mu.Lock()
+	if a.closed || a.pairToken != tok || time.Now().After(a.pairExpiry) {
+		a.mu.Unlock()
+		_ = proto.WriteJSON(tc, proto.FramePairAck, proto.PairAckMsg{OK: false, Error: "pairing token expired or already used"})
+		return
+	}
+	oldMasters := append([]config.TrustedMaster(nil), a.cfg.TrustedMasters...)
+	a.cfg.UpsertTrustedMaster(config.TrustedMaster{
+		NodeID:      masterNodeID,
+		Name:        req.MasterName,
+		Fingerprint: masterFP,
+		PublicKey:   pubB64,
+		PairedAt:    time.Now().Format(time.RFC3339),
+	})
+	saveErr := config.SaveSlaveConfig(a.configDir, a.cfg)
+	if saveErr != nil {
+		a.cfg.TrustedMasters = oldMasters
+		a.mu.Unlock()
+		_ = proto.WriteJSON(tc, proto.FramePairAck, proto.PairAckMsg{OK: false, Error: saveErr.Error()})
+		return
+	}
+	a.pairToken = ""
+	a.pairExpiry = time.Time{}
+	a.pairFailures = 0
+	slaveName := a.cfg.Name
+	a.mu.Unlock()
+
+	slaveMAC := crypto.ComputePairMAC(tok, "slave", ekm, masterFP, a.id.Fingerprint)
+	_ = proto.WriteJSON(tc, proto.FramePairAck, proto.PairAckMsg{
+		OK:          true,
+		SlaveNodeID: a.id.NodeID,
+		SlaveName:   slaveName,
+		Hostname:    localHostname(),
+		OS:          runtime.GOOS,
+		ControlPort: a.controlPort,
+		MAC:         hex.EncodeToString(slaveMAC),
+	})
+	a.logger.Printf("paired with master %q (%s)", req.MasterName, masterNodeID)
+}
+
+func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNodeID, masterFP string, payload []byte) {
+	var hello proto.HelloMsg
+	if err := proto.UnmarshalJSON(payload, &hello); err != nil {
+		_ = proto.WriteJSON(tc, proto.FrameHelloAck, proto.HelloAckMsg{OK: false, ErrorMessage: "invalid hello"})
+		_ = tc.Close()
+		return
+	}
+	if hello.Version != proto.ProtocolVersion {
+		_ = proto.WriteJSON(tc, proto.FrameHelloAck, proto.HelloAckMsg{
+			OK:           false,
+			Version:      proto.ProtocolVersion,
+			ErrorMessage: fmt.Sprintf("protocol version mismatch (master=%d slave=%d)", hello.Version, proto.ProtocolVersion),
+		})
+		_ = tc.Close()
+		return
+	}
+
+	a.mu.Lock()
+	trusted, ok := a.cfg.FindTrustedMasterByFingerprint(masterFP)
+	slaveName := a.cfg.Name
+	clipSync := a.cfg.ClipboardSync
+	a.mu.Unlock()
+
+	if !ok {
+		a.logger.Printf("rejected untrusted master %s from %s", masterFP, tc.RemoteAddr())
+		_ = proto.WriteJSON(tc, proto.FrameHelloAck, proto.HelloAckMsg{OK: false, ErrorMessage: "untrusted master"})
+		_ = tc.Close()
+		return
+	}
+
+	_ = tc.SetDeadline(time.Time{})
+
+	var resetErr error
+	if hello.HardReset {
+		a.resetMu.Lock()
+		resetErr = a.injector.Reset(ctx)
+		a.resetMu.Unlock()
+		a.mu.Lock()
+		if resetErr != nil {
+			a.inputReady = false
+			a.inputErr = resetErr.Error()
+		} else {
+			a.inputReady = true
+			a.inputErr = ""
+		}
+		a.mu.Unlock()
+	} else {
+		_ = a.injector.ReleaseAll()
+	}
+
+	b := a.injector.ScreenBounds()
+	ack := proto.HelloAckMsg{
+		OK:           true,
+		Version:      proto.ProtocolVersion,
+		NodeID:       a.id.NodeID,
+		Name:         slaveName,
+		Hostname:     localHostname(),
+		OS:           runtime.GOOS,
+		ScreenWidth:  b.W,
+		ScreenHeight: b.H,
+		InputReady:   a.isInputReady(),
+	}
+	if resetErr != nil {
+		ack.ErrorMessage = resetErr.Error()
+	}
+
+	sess := tunnel.NewSession(tc, tunnel.Options{
+		PingInterval: a.opts.PingInterval,
+		PongTimeout:  a.opts.PongTimeout,
+		SendPings:    false,
+		OnEnter: func(msg proto.EnterMsg) {
+			_ = a.injector.Enter(kvm.ParseEdge(msg.Edge), msg.Pos, kvm.ParseEdge(msg.ReturnEdge), msg.SwapCmdCtrl)
+		},
+		OnInput: func(ev kvm.InputEvent) {
+			_ = a.injector.Inject(ev)
+		},
+		OnReleaseAll: func() {
+			_ = a.injector.ReleaseAll()
+		},
+		OnClipboard: func(text string) {
+			if clipSync {
+				_ = a.clipboard.WriteText(text)
+			}
+		},
+		OnCmdReset: func(msg proto.CmdResetMsg) proto.CmdResultMsg {
+			a.logger.Printf("received CMD_RESET (hard=%v)", msg.Hard)
+			a.resetMu.Lock()
+			err := a.injector.Reset(ctx)
+			a.resetMu.Unlock()
+			a.mu.Lock()
+			if err != nil {
+				a.inputReady = false
+				a.inputErr = err.Error()
+			} else {
+				a.inputReady = true
+				a.inputErr = ""
+			}
+			ready := a.inputReady
+			a.mu.Unlock()
+			if err != nil {
+				return proto.CmdResultMsg{OK: false, Message: err.Error(), InputReady: ready}
+			}
+			return proto.CmdResultMsg{OK: true, Message: "input injector reset", InputReady: ready}
+		},
+	})
+
+	// Atomically swap active session while verifying agent hasn't shut down.
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		sess.Close(errors.New("slave shutting down"))
+		return
+	}
+	prevSess := a.activeSess
+	a.activeSess = sess
+	a.activeMasterID = trusted.NodeID
+	a.mu.Unlock()
+
+	if prevSess != nil {
+		prevSess.Close(errors.New("replaced by new master session"))
+	}
+
+	if err := sess.WriteJSON(proto.FrameHelloAck, ack); err != nil {
+		sess.Close(err)
+	} else {
+		_ = sess.SendScreenInfo(proto.ScreenInfoMsg{Width: b.W, Height: b.H, OS: runtime.GOOS})
+		a.logger.Printf("master %q (%s) connected from %s", trusted.Name, masterNodeID, tc.RemoteAddr())
+		_ = sess.Run(ctx)
+	}
+
+	a.mu.Lock()
+	isCurrent := a.activeSess == sess
+	if isCurrent {
+		a.activeSess = nil
+		a.activeMasterID = ""
+	}
+	a.mu.Unlock()
+	if isCurrent {
+		_ = a.injector.ReleaseAll()
+	}
+	a.logger.Printf("master %q disconnected: %v", trusted.Name, sess.Err())
+}
+
+func (a *Agent) ipcMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		if !ipc.RequireMethod(w, r, http.MethodGet) {
+			return
+		}
+		ipc.WriteJSON(w, http.StatusOK, a.Status())
+	})
+	mux.HandleFunc("/v1/pair/start", func(w http.ResponseWriter, r *http.Request) {
+		if !ipc.RequireMethod(w, r, http.MethodPost) {
+			return
+		}
+		var req struct {
+			TTLSeconds int `json:"ttl_seconds"`
+		}
+		_ = ipc.ReadJSON(r, &req)
+		ttl := 5 * time.Minute
+		if req.TTLSeconds > 0 {
+			ttl = time.Duration(req.TTLSeconds) * time.Second
+		}
+		ipc.WriteJSON(w, http.StatusOK, a.StartPairingWindow(ttl))
+	})
+	mux.HandleFunc("/v1/trust", func(w http.ResponseWriter, r *http.Request) {
+		if !ipc.RequireMethod(w, r, http.MethodPost) {
+			return
+		}
+		var m config.TrustedMaster
+		if err := ipc.ReadJSON(r, &m); err != nil {
+			ipc.WriteError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+		pub, err := crypto.ParsePublicKeyBase64(m.PublicKey)
+		if err != nil {
+			ipc.WriteError(w, http.StatusBadRequest, "invalid public_key: "+err.Error())
+			return
+		}
+		if m.NodeID == "" || m.NodeID != crypto.NodeIDFromPubKey(pub) {
+			ipc.WriteError(w, http.StatusBadRequest, "node_id does not match public_key")
+			return
+		}
+		if fpBytes, err := hex.DecodeString(strings.ToLower(m.Fingerprint)); err != nil || len(fpBytes) != 32 {
+			ipc.WriteError(w, http.StatusBadRequest, "invalid SHA-256 fingerprint hex")
+			return
+		}
+		m.Fingerprint = strings.ToLower(m.Fingerprint)
+		if m.PairedAt == "" {
+			m.PairedAt = time.Now().Format(time.RFC3339)
+		}
+		if err := a.TrustMaster(m); err != nil {
+			ipc.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ipc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	return mux
+}

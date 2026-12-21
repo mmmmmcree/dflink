@@ -1,0 +1,430 @@
+package master
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"testing"
+	"time"
+
+	"dflink/internal/config"
+	"dflink/internal/ipc"
+	"dflink/internal/kvm"
+	"dflink/internal/slave"
+)
+
+func newTestSlave(t *testing.T, dir string) (*slave.Agent, *kvm.MockInjector, *kvm.MockClipboard) {
+	t.Helper()
+	cfg, err := config.LoadSlaveConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Name = "slave-mac"
+	cfg.ListenAddr = "127.0.0.1:0"
+	if err := config.SaveSlaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	inj := kvm.NewMockInjector(1920, 1080)
+	clip := &kvm.MockClipboard{}
+	agent, err := slave.New(slave.Options{
+		ConfigDir:           dir,
+		DisableIPC:          true,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		PingInterval:        100 * time.Millisecond,
+		PongTimeout:         1 * time.Second,
+		Logger:              log.New(io.Discard, "", 0),
+		Injector:            inj,
+		Clipboard:           clip,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return agent, inj, clip
+}
+
+func newTestMaster(t *testing.T, dir string, discTarget string) (*Daemon, *kvm.MockCapturer, *kvm.MockClipboard) {
+	t.Helper()
+	cfg, err := config.LoadMasterConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Name = "master-win"
+	if err := config.SaveMasterConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var extras []string
+	if discTarget != "" {
+		extras = []string{discTarget}
+	}
+	cap := kvm.NewMockCapturer(2560, 1440)
+	clip := &kvm.MockClipboard{}
+	d, err := New(Options{
+		ConfigDir:             dir,
+		DisableIPC:            true,
+		DisableAutoReconnect:  true,
+		ExtraDiscoveryTargets: extras,
+		PingInterval:          100 * time.Millisecond,
+		PongTimeout:           1 * time.Second,
+		Logger:                log.New(io.Discard, "", 0),
+		Capturer:              cap,
+		Clipboard:             clip,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, cap, clip
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out: %s", msg)
+}
+
+func TestEndToEndPairInputClipboardLeaveAndRecovery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveDir := t.TempDir()
+	masterDir := t.TempDir()
+
+	// 1. Start Slave #1 and Master
+	s1, inj1, sClip1 := newTestSlave(t, slaveDir)
+	if err := s1.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m, mCap, mClip := newTestMaster(t, masterDir, s1.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// 2. Pair without IP via signed UDP discovery (with SwapCmdCtrl enabled!)
+	pairResp := s1.StartPairingWindow(2 * time.Minute)
+	peer, err := m.Pair(ctx, pairResp.Token, "", "right", "macbook", true)
+	if err != nil {
+		t.Fatalf("Pair via discovery failed: %v", err)
+	}
+	if peer.Name != "macbook" || !peer.SwapCmdCtrl || peer.ControlPort != s1.ControlPort() {
+		t.Fatalf("unexpected paired peer: %+v", peer)
+	}
+
+	// 3. Cross right edge -> Master clipboard syncs to Slave & focus switches to Slave
+	_ = mClip.WriteText("copied-on-master")
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeRight, NormPos: 0.4})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "macbook"
+	}, "focus switch to macbook")
+	waitForCondition(t, 2*time.Second, func() bool {
+		txt, _ := sClip1.ReadText()
+		return txt == "copied-on-master"
+	}, "master->slave clipboard sync")
+
+	// 4. Send mouse move + click + LeftCtrl key (must swap to LeftMeta on Slave!)
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputMouseMoveRel, DX: 25, DY: -10}})
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputMouseButton, Button: kvm.ButtonLeft, Down: true}})
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyLeftCtrl, Down: true}})
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		return len(inj1.Events()) >= 3
+	}, "input events injected on slave")
+	evs := inj1.Events()
+	if evs[0].Type != kvm.InputMouseMoveRel || evs[0].DX != 25 || evs[0].DY != -10 {
+		t.Fatalf("unexpected move event: %+v", evs[0])
+	}
+	if evs[1].Type != kvm.InputMouseButton || evs[1].Button != kvm.ButtonLeft || !evs[1].Down {
+		t.Fatalf("unexpected button event: %+v", evs[1])
+	}
+	if evs[2].Type != kvm.InputKey || evs[2].Code != kvm.KeyLeftMeta || !evs[2].Down {
+		t.Fatalf("expected LeftCtrl swapped to LeftMeta, got %+v", evs[2])
+	}
+
+	// 5. Slave leaves left edge -> Slave clipboard syncs back to Master & focus returns local
+	_ = sClip1.WriteText("copied-on-slave")
+	inj1.TriggerLeave(kvm.EdgeLeft, 0.4)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local"
+	}, "return to local focus")
+	waitForCondition(t, 2*time.Second, func() bool {
+		txt, _ := mClip.ReadText()
+		return txt == "copied-on-slave"
+	}, "slave->master clipboard sync")
+
+	// 6. Test disconnect while focused snaps focus back to local immediately!
+	if err := m.FocusPeer("macbook"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool { return mCap.IsRemoteActive() }, "remote focus active")
+	s1.Close()
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local"
+	}, "focus snap back to local on slave drop")
+
+	// 7. IP change auto-recovery via L1 signed UDP discovery
+	s2, inj2, _ := newTestSlave(t, slaveDir)
+	if err := s2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	m.mu.Lock()
+	m.cfg.Peers[0].LastIP = "127.0.0.1"
+	m.cfg.Peers[0].ControlPort = 1 // dead port
+	m.mu.Unlock()
+	m.setExtraDiscoveryTargets([]string{s2.DiscoveryAddr()})
+
+	statuses, err := m.Reconnect(ctx, "macbook", ReconnectOptions{})
+	if err != nil || len(statuses) != 1 || statuses[0].State != "connected" {
+		t.Fatalf("Reconnect after IP change failed: statuses=%+v err=%v", statuses, err)
+	}
+	if statuses[0].RecoveryTier != "L1:udp_discovery" {
+		t.Fatalf("expected L1:udp_discovery, got %s", statuses[0].RecoveryTier)
+	}
+
+	// 8. Fallback direct IP connect (without peer name) + hard reset + LastIP update
+	_ = m.Disconnect("macbook")
+	m.mu.Lock()
+	m.cfg.Peers[0].LastIP = "198.51.100.99"
+	m.cfg.Peers[0].ControlPort = 1
+	m.mu.Unlock()
+	m.setExtraDiscoveryTargets(nil)
+
+	st, err := m.ConnectDirect(ctx, s2.ControlAddr(), "", true)
+	if err != nil {
+		t.Fatalf("Fallback ConnectDirect failed: %v", err)
+	}
+	if st.Name != "macbook" || st.State != "connected" || st.RecoveryTier != "direct:ip" {
+		t.Fatalf("unexpected fallback status: %+v", st)
+	}
+	if inj2.ResetCount() < 1 {
+		t.Fatalf("expected hard_reset to reset slave injector")
+	}
+	pCopy, _ := m.getPeerCopy(peer.NodeID)
+	if gotAddr := fmt.Sprintf("%s:%d", pCopy.LastIP, pCopy.ControlPort); gotAddr != s2.ControlAddr() {
+		t.Fatalf("expected saved addr %s, got %s", s2.ControlAddr(), gotAddr)
+	}
+
+	// Verify input still flows after fallback recovery.
+	inj2.ClearEvents()
+	if err := m.FocusPeer("macbook"); err != nil {
+		t.Fatal(err)
+	}
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyA, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool { return len(inj2.Events()) >= 1 }, "input after fallback")
+}
+
+func TestPairRejectsWrongToken(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, _, _ := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, _, _ := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	_ = s.StartPairingWindow(2 * time.Minute)
+	if _, err := m.Pair(ctx, "BAD-CODE", s.ControlAddr(), "right", "bad", false); err == nil {
+		t.Fatalf("expected pairing with wrong token to fail")
+	}
+}
+
+// TestIPCEndToEndTunnelsSurviveHTTPResponse guards Critical Bug #1 (binding tunnel ctx to HTTP r.Context())
+// and verifies Hostname population and IPC peer removal without resurrection.
+func TestIPCEndToEndTunnelsSurviveHTTPResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveDir := t.TempDir()
+	masterDir := t.TempDir()
+
+	scfg, _ := config.LoadSlaveConfig(slaveDir)
+	scfg.Name = "slave-ipc"
+	scfg.ListenAddr = "127.0.0.1:0"
+	scfg.IPCPort = 0
+	_ = config.SaveSlaveConfig(slaveDir, scfg)
+
+	s, inj, _ := newTestSlave(t, slaveDir)
+	s.Close() // unused helper
+	s, err := slave.New(slave.Options{
+		ConfigDir:           slaveDir,
+		DisableIPC:          false,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		PingInterval:        100 * time.Millisecond,
+		PongTimeout:         1 * time.Second,
+		Logger:              log.New(io.Discard, "", 0),
+		Injector:            inj,
+		Clipboard:           &kvm.MockClipboard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	mcfg, _ := config.LoadMasterConfig(masterDir)
+	mcfg.Name = "master-ipc"
+	mcfg.IPCPort = 0
+	_ = config.SaveMasterConfig(masterDir, mcfg)
+
+	mCap := kvm.NewMockCapturer(1920, 1080)
+	m, err := New(Options{
+		ConfigDir:             masterDir,
+		DisableIPC:            false,
+		DisableAutoReconnect:  true,
+		ExtraDiscoveryTargets: []string{s.DiscoveryAddr()},
+		PingInterval:          100 * time.Millisecond,
+		PongTimeout:           1 * time.Second,
+		Logger:                log.New(io.Discard, "", 0),
+		Capturer:              mCap,
+		Clipboard:             &kvm.MockClipboard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	sCLI, err := ipc.NewClient(slaveDir, "slave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mCLI, err := ipc.NewClient(masterDir, "master")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var pResp slave.PairStartResponse
+	if err := sCLI.Post(ctx, "/v1/pair/start", map[string]int{"ttl_seconds": 60}, &pResp); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pair over IPC (HTTP request context cancels immediately on return).
+	var rec config.PeerRecord
+	if err := mCLI.Post(ctx, "/v1/pair", map[string]any{
+		"token":    pResp.Token,
+		"addr":     s.ControlAddr(),
+		"position": "right",
+		"name":     "ipcpeer",
+	}, &rec); err != nil {
+		t.Fatalf("IPC pair failed: %v", err)
+	}
+	if rec.Hostname == "" {
+		t.Fatalf("expected Hostname to be populated after pairing")
+	}
+
+	// Wait past HTTP return — tunnel MUST remain connected!
+	time.Sleep(250 * time.Millisecond)
+	var st StatusSnapshot
+	if err := mCLI.Get(ctx, "/v1/status", &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Peers) != 1 || st.Peers[0].State != "connected" {
+		t.Fatalf("tunnel died after IPC /v1/pair returned: %+v", st.Peers)
+	}
+
+	// Direct connect over IPC and verify tunnel stays alive after HTTP return.
+	var dst PeerStatus
+	if err := mCLI.Post(ctx, "/v1/connect", map[string]any{
+		"addr":       s.ControlAddr(),
+		"hard_reset": true,
+	}, &dst); err != nil {
+		t.Fatalf("IPC connect failed: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if err := mCLI.Get(ctx, "/v1/status", &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Peers) != 1 || st.Peers[0].State != "connected" {
+		t.Fatalf("tunnel died after IPC /v1/connect returned: %+v", st.Peers)
+	}
+
+	// Focus and remove via IPC; verify peer is gone from both memory and disk.
+	var focusResp map[string]any
+	if err := mCLI.Post(ctx, "/v1/focus", map[string]string{"target": "ipcpeer"}, &focusResp); err != nil {
+		t.Fatalf("IPC focus failed: %v", err)
+	}
+	var rmResp map[string]bool
+	if err := mCLI.Post(ctx, "/v1/peer/remove", map[string]string{"peer": "ipcpeer"}, &rmResp); err != nil {
+		t.Fatalf("IPC peer remove failed: %v", err)
+	}
+	if err := mCLI.Get(ctx, "/v1/status", &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Peers) != 0 || st.ActiveFocus != "local" {
+		t.Fatalf("expected removed peer and local focus, got %+v", st)
+	}
+	loaded, err := config.LoadMasterConfig(masterDir)
+	if err != nil || len(loaded.Peers) != 0 {
+		t.Fatalf("expected peer removed from disk, got %+v err=%v", loaded.Peers, err)
+	}
+}
+
+func TestAutoReconnectRespectsManualDisconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveDir := t.TempDir()
+	masterDir := t.TempDir()
+
+	s, _, _ := newTestSlave(t, slaveDir)
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	mcfg := config.DefaultMasterConfig()
+	mcfg.Name = "master-auto"
+	mcfg.AutoReconnect = true
+	_ = config.SaveMasterConfig(masterDir, mcfg)
+
+	m, err := New(Options{
+		ConfigDir:             masterDir,
+		DisableIPC:            true,
+		DisableAutoReconnect:  false,
+		ExtraDiscoveryTargets: []string{s.DiscoveryAddr()},
+		PingInterval:          100 * time.Millisecond,
+		PongTimeout:           1 * time.Second,
+		Logger:                log.New(io.Discard, "", 0),
+		Capturer:              kvm.NewMockCapturer(1920, 1080),
+		Clipboard:             &kvm.MockClipboard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pResp := s.StartPairingWindow(2 * time.Minute)
+	if _, err := m.Pair(ctx, pResp.Token, s.ControlAddr(), "right", "auto", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Disconnect("auto"); err != nil {
+		t.Fatal(err)
+	}
+	// Manual disconnect must NOT be overridden by autoLoop.
+	time.Sleep(1500 * time.Millisecond)
+	st := m.Status()
+	if len(st.Peers) != 1 || st.Peers[0].State != "disconnected" {
+		t.Fatalf("autoLoop overrode manual disconnect: %+v", st.Peers)
+	}
+}

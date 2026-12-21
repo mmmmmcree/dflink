@@ -1,0 +1,131 @@
+package proto
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+const ProtocolVersion = 2
+
+type HelloMsg struct {
+	Version   int    `json:"version"`
+	NodeID    string `json:"node_id"`
+	Name      string `json:"name"`
+	HardReset bool   `json:"hard_reset,omitempty"`
+}
+
+type HelloAckMsg struct {
+	OK           bool   `json:"ok"`
+	Version      int    `json:"version"`
+	NodeID       string `json:"node_id"`
+	Name         string `json:"name"`
+	Hostname     string `json:"hostname,omitempty"`
+	OS           string `json:"os"`
+	ScreenWidth  int    `json:"screen_width"`
+	ScreenHeight int    `json:"screen_height"`
+	InputReady   bool   `json:"input_ready"`
+	ErrorMessage string `json:"error,omitempty"`
+}
+
+type EnterMsg struct {
+	Edge        string  `json:"edge"`        // edge crossed on master (left|right|up|down)
+	Pos         float64 `json:"pos"`         // normalized 0..1 coordinate along edge
+	ReturnEdge  string  `json:"return_edge"` // edge on slave that returns to master
+	SwapCmdCtrl bool    `json:"swap_cmd_ctrl,omitempty"`
+}
+
+type LeaveMsg struct {
+	Edge string  `json:"edge"` // edge crossed on slave (left|right|up|down)
+	Pos  float64 `json:"pos"`  // normalized 0..1 coordinate along edge
+}
+
+type ScreenInfoMsg struct {
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	OS     string `json:"os"`
+}
+
+type CmdResetMsg struct {
+	RequestID uint64 `json:"request_id"`
+	Hard      bool   `json:"hard"`
+}
+
+type CmdResultMsg struct {
+	RequestID  uint64 `json:"request_id"`
+	OK         bool   `json:"ok"`
+	Message    string `json:"message,omitempty"`
+	InputReady bool   `json:"input_ready"`
+}
+
+type StatusMsg struct {
+	InputReady   bool   `json:"input_ready"`
+	ScreenWidth  int    `json:"screen_width,omitempty"`
+	ScreenHeight int    `json:"screen_height,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+}
+
+type PairReqMsg struct {
+	MasterNodeID string `json:"master_node_id"`
+	MasterName   string `json:"master_name"`
+	MAC          string `json:"mac"` // hex HMAC-SHA256 bound to EKM
+}
+
+type PairAckMsg struct {
+	OK          bool   `json:"ok"`
+	SlaveNodeID string `json:"slave_node_id,omitempty"`
+	SlaveName   string `json:"slave_name,omitempty"`
+	Hostname    string `json:"hostname,omitempty"`
+	OS          string `json:"os,omitempty"`
+	ControlPort int    `json:"control_port,omitempty"`
+	MAC         string `json:"mac,omitempty"` // hex HMAC-SHA256 bound to EKM
+	Error       string `json:"error,omitempty"`
+}
+
+const (
+	DiscoveryTypeDiscover     = "discover"
+	DiscoveryTypeAnnounce     = "announce"
+	DiscoveryTypePairDiscover = "pair_discover"
+	DiscoveryTypePairAnnounce = "pair_announce"
+)
+
+// DiscoveryPacket is exchanged over LAN UDP broadcast for zero-IP discovery and pairing.
+type DiscoveryPacket struct {
+	Type         string   `json:"type"`
+	NodeID       string   `json:"node_id,omitempty"`
+	TargetNodeID string   `json:"target_node_id,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	Hostname     string   `json:"hostname,omitempty"`
+	OS           string   `json:"os,omitempty"`
+	ControlPort  int      `json:"control_port,omitempty"`
+	IPs          []string `json:"ips,omitempty"`
+	Nonce        string   `json:"nonce"`
+	Timestamp    int64    `json:"timestamp"`
+	Sig          string   `json:"sig,omitempty"` // base64 Ed25519 signature (discover/announce)
+	MAC          string   `json:"mac,omitempty"` // hex HMAC-SHA256 (pair_discover/pair_announce)
+}
+
+// DiscoverySignBytes returns the canonical length-prefixed byte representation covered by Sig or MAC
+// (prevents delimiter injection).
+func (p DiscoveryPacket) DiscoverySignBytes() []byte {
+	ips := append([]string(nil), p.IPs...)
+	sort.Strings(ips)
+	fields := []string{
+		"dflink-disc-v2",
+		p.Type,
+		p.NodeID,
+		p.TargetNodeID,
+		p.Name,
+		p.Hostname,
+		p.OS,
+		fmt.Sprintf("%d", p.ControlPort),
+		strings.Join(ips, ","),
+		p.Nonce,
+		fmt.Sprintf("%d", p.Timestamp),
+	}
+	var b strings.Builder
+	for _, f := range fields {
+		fmt.Fprintf(&b, "%d:%s;", len(f), f)
+	}
+	return []byte(b.String())
+}

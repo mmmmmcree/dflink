@@ -1,0 +1,553 @@
+package master
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"dflink/internal/config"
+	"dflink/internal/crypto"
+	"dflink/internal/discovery"
+	"dflink/internal/kvm"
+	"dflink/internal/proto"
+	"dflink/internal/tunnel"
+)
+
+// PeerStatus describes the live status of a paired slave peer.
+type PeerStatus struct {
+	NodeID        string `json:"node_id"`
+	Name          string `json:"name"`
+	OS            string `json:"os,omitempty"`
+	Position      string `json:"position"`
+	SwapCmdCtrl   bool   `json:"swap_cmd_ctrl,omitempty"`
+	Fingerprint   string `json:"fingerprint"`
+	LastIP        string `json:"last_ip"`
+	ControlPort   int    `json:"control_port"`
+	Hostname      string `json:"hostname,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	State         string `json:"state"` // connected | connecting | disconnected
+	ConnectedAddr string `json:"connected_addr,omitempty"`
+	RTTMs         int64  `json:"rtt_ms"`
+	ScreenWidth   int    `json:"screen_width,omitempty"`
+	ScreenHeight  int    `json:"screen_height,omitempty"`
+	InputReady    bool   `json:"input_ready"`
+	RecoveryTier  string `json:"recovery_tier,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
+	LastSeen      string `json:"last_seen,omitempty"`
+}
+
+// ReconnectOptions controls recovery ladder behavior.
+type ReconnectOptions struct {
+	ScanSubnet bool
+	HardReset  bool
+}
+
+type peerController struct {
+	daemon *Daemon
+	nodeID string
+
+	connectMu     sync.Mutex // serializes connect/attach attempts per peer
+	mu            sync.Mutex
+	state         string
+	connectedAddr string
+	recoveryTier  string
+	lastError     string
+	osName        string
+	screenW       int
+	screenH       int
+	inputReady    bool
+	sess          *tunnel.Session
+	manualPause   atomic.Bool
+
+	wakeCh    chan struct{}
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	loopStart sync.Once
+}
+
+func newPeerController(d *Daemon, nodeID string) *peerController {
+	return &peerController{
+		daemon: d,
+		nodeID: nodeID,
+		state:  "disconnected",
+		wakeCh: make(chan struct{}, 1),
+		stopCh: make(chan struct{}),
+	}
+}
+
+func (pc *peerController) startAutoLoop(ctx context.Context) {
+	pc.loopStart.Do(func() {
+		go pc.autoLoop(ctx)
+	})
+}
+
+func (pc *peerController) stop() {
+	pc.stopOnce.Do(func() {
+		close(pc.stopCh)
+	})
+	pc.disconnect(errors.New("peer removed"))
+}
+
+func (pc *peerController) wake() {
+	select {
+	case pc.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (pc *peerController) activeSession() *tunnel.Session {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.sess
+}
+
+func (pc *peerController) isConnected() bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.sess != nil && !pc.sess.IsClosed()
+}
+
+func (pc *peerController) sendInput(ev kvm.InputEvent) error {
+	sess := pc.activeSession()
+	if sess == nil || sess.IsClosed() {
+		return errors.New("peer not connected")
+	}
+	return sess.SendInput(ev)
+}
+
+func (pc *peerController) autoLoop(ctx context.Context) {
+	backoffs := []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 15 * time.Second}
+	attempt := 0
+	pc.wake()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-pc.stopCh:
+			return
+		case <-pc.wakeCh:
+			attempt = 0
+		}
+
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-pc.stopCh:
+				return
+			default:
+			}
+
+			peer, ok := pc.daemon.getPeerCopy(pc.nodeID)
+			if !ok || !peer.Enabled || !pc.daemon.autoReconnectEnabled() || pc.manualPause.Load() {
+				break
+			}
+			if pc.isConnected() {
+				break
+			}
+
+			_, err := pc.reconnect(ctx, ReconnectOptions{}, true)
+			if err == nil {
+				attempt = 0
+				break
+			}
+
+			delay := backoffs[attempt]
+			if attempt < len(backoffs)-1 {
+				attempt++
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-pc.stopCh:
+				timer.Stop()
+				return
+			case <-pc.wakeCh:
+				timer.Stop()
+				attempt = 0
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+func (pc *peerController) disconnect(reason error) {
+	pc.mu.Lock()
+	sess := pc.sess
+	pc.sess = nil
+	pc.state = "disconnected"
+	pc.connectedAddr = ""
+	pc.mu.Unlock()
+	if sess != nil {
+		sess.Close(reason)
+	}
+	pc.daemon.router.onPeerDisconnected(pc.nodeID)
+}
+
+func (pc *peerController) status() PeerStatus {
+	peer, _ := pc.daemon.getPeerCopy(pc.nodeID)
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	rttMs := int64(0)
+	if pc.sess != nil && !pc.sess.IsClosed() {
+		rttMs = pc.sess.LastRTT().Milliseconds()
+	}
+	return PeerStatus{
+		NodeID:        peer.NodeID,
+		Name:          peer.Name,
+		OS:            pc.osName,
+		Position:      peer.Position,
+		SwapCmdCtrl:   peer.SwapCmdCtrl,
+		Fingerprint:   peer.Fingerprint,
+		LastIP:        peer.LastIP,
+		ControlPort:   peer.ControlPort,
+		Hostname:      peer.Hostname,
+		Enabled:       peer.Enabled,
+		State:         pc.state,
+		ConnectedAddr: pc.connectedAddr,
+		RTTMs:         rttMs,
+		ScreenWidth:   pc.screenW,
+		ScreenHeight:  pc.screenH,
+		InputReady:    pc.inputReady,
+		RecoveryTier:  pc.recoveryTier,
+		LastError:     pc.lastError,
+		LastSeen:      peer.LastSeen,
+	}
+}
+
+func (pc *peerController) reset(ctx context.Context, hard bool) (proto.CmdResultMsg, error) {
+	sess := pc.activeSession()
+	if sess == nil || sess.IsClosed() {
+		return proto.CmdResultMsg{}, errors.New("peer is not connected")
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return sess.SendReset(rctx, hard)
+}
+
+// reconnect runs the L0 -> L1 -> L2 -> (optional L3) recovery ladder.
+// When fromAutoLoop is true, it respects manualPause and does not clear it.
+func (pc *peerController) reconnect(dialCtx context.Context, opts ReconnectOptions, fromAutoLoop bool) (PeerStatus, error) {
+	pc.connectMu.Lock()
+	defer pc.connectMu.Unlock()
+
+	if fromAutoLoop && pc.manualPause.Load() {
+		return pc.status(), errors.New("paused manually")
+	}
+	if !fromAutoLoop {
+		pc.manualPause.Store(false)
+	}
+
+	peer, ok := pc.daemon.getPeerCopy(pc.nodeID)
+	if !ok {
+		return PeerStatus{}, fmt.Errorf("unknown peer %s", pc.nodeID)
+	}
+	pc.mu.Lock()
+	if pc.sess == nil || pc.sess.IsClosed() {
+		pc.state = "connecting"
+	}
+	pc.mu.Unlock()
+
+	var lastErr error
+
+	// L0: Direct dial last known IP
+	if peer.LastIP != "" {
+		addr := net.JoinHostPort(peer.LastIP, strconv.Itoa(peer.ControlPort))
+		if st, err := pc.dialAndAttachLocked(dialCtx, addr, peer, opts.HardReset, "L0:last_ip", 1500*time.Millisecond, fromAutoLoop); err == nil {
+			return st, nil
+		} else {
+			lastErr = err
+		}
+	}
+
+	if fromAutoLoop && pc.manualPause.Load() {
+		return pc.status(), errors.New("paused manually")
+	}
+
+	// L1: Signed LAN UDP broadcast discovery
+	discOpts := discovery.DiscoverOptions{
+		DiscoveryPort: pc.daemon.discoveryPort(),
+		Timeout:       1200 * time.Millisecond,
+		ExtraTargets:  pc.daemon.extraDiscoveryTargets(),
+	}
+	found, err := discovery.DiscoverPeer(dialCtx, pc.daemon.id, []config.PeerRecord{peer}, peer.NodeID, discOpts)
+	if err == nil {
+		for _, f := range found {
+			port := f.ControlPort
+			if port <= 0 {
+				port = peer.ControlPort
+			}
+			for _, ip := range f.CandidateIPs() {
+				addr := net.JoinHostPort(ip, strconv.Itoa(port))
+				if st, err := pc.dialAndAttachLocked(dialCtx, addr, peer, opts.HardReset, "L1:udp_discovery", 1500*time.Millisecond, fromAutoLoop); err == nil {
+					return st, nil
+				} else {
+					lastErr = err
+				}
+			}
+		}
+	} else {
+		lastErr = err
+	}
+
+	// L2: Fresh hostname / mDNS resolution
+	if peer.Hostname != "" {
+		if ips, err := discovery.FreshResolveIPv4(dialCtx, peer.Hostname); err == nil {
+			for _, ip := range ips {
+				addr := net.JoinHostPort(ip, strconv.Itoa(peer.ControlPort))
+				if st, err := pc.dialAndAttachLocked(dialCtx, addr, peer, opts.HardReset, "L2:hostname", 1500*time.Millisecond, fromAutoLoop); err == nil {
+					return st, nil
+				} else {
+					lastErr = err
+				}
+			}
+		} else {
+			lastErr = err
+		}
+	}
+
+	// L3: Optional /24 subnet TLS-fingerprint scan
+	if opts.ScanSubnet {
+		fps := map[string]struct{}{strings.ToLower(peer.Fingerprint): {}}
+		if addr, _, err := discovery.ScanSubnetForPeer(dialCtx, pc.daemon.id, fps, peer.ControlPort, 64); err == nil {
+			if st, err := pc.dialAndAttachLocked(dialCtx, addr, peer, opts.HardReset, "L3:subnet_scan", 2000*time.Millisecond, fromAutoLoop); err == nil {
+				return st, nil
+			} else {
+				lastErr = err
+			}
+		} else {
+			lastErr = err
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("peer %s unreachable via L0/L1/L2", peer.Name)
+	}
+	pc.mu.Lock()
+	if pc.sess == nil || pc.sess.IsClosed() {
+		pc.state = "disconnected"
+	}
+	pc.lastError = lastErr.Error()
+	pc.mu.Unlock()
+	return pc.status(), lastErr
+}
+
+func (pc *peerController) dialAndAttach(
+	dialCtx context.Context,
+	addr string,
+	peer config.PeerRecord,
+	hardReset bool,
+	tier string,
+	dialTimeout time.Duration,
+) (PeerStatus, error) {
+	pc.connectMu.Lock()
+	defer pc.connectMu.Unlock()
+	return pc.dialAndAttachLocked(dialCtx, addr, peer, hardReset, tier, dialTimeout, false)
+}
+
+func (pc *peerController) dialAndAttachLocked(
+	dialCtx context.Context,
+	addr string,
+	peer config.PeerRecord,
+	hardReset bool,
+	tier string,
+	dialTimeout time.Duration,
+	fromAutoLoop bool,
+) (PeerStatus, error) {
+	if fromAutoLoop && pc.manualPause.Load() {
+		return pc.status(), errors.New("paused manually")
+	}
+	dctx, dcancel := context.WithTimeout(dialCtx, dialTimeout)
+	defer dcancel()
+	dialer := &net.Dialer{}
+	raw, err := dialer.DialContext(dctx, "tcp", addr)
+	if err != nil {
+		return PeerStatus{}, fmt.Errorf("dial %s: %w", addr, err)
+	}
+	crypto.SetTCPNoDelay(raw)
+
+	allowed := map[string]struct{}{strings.ToLower(peer.Fingerprint): {}}
+	tc := tls.Client(raw, crypto.MasterTLSConfig(pc.daemon.id, allowed))
+	hctx, hcancel := context.WithTimeout(dialCtx, 4*time.Second)
+	err = tc.HandshakeContext(hctx)
+	hcancel()
+	if err != nil {
+		_ = tc.Close()
+		return PeerStatus{}, fmt.Errorf("tls handshake %s: %w", addr, err)
+	}
+	return pc.attachHandshakedConn(dialCtx, tc, addr, peer, hardReset, tier, fromAutoLoop)
+}
+
+// attachHandshakedConn completes Hello/HelloAck under dialCtx (e.g. an HTTP request ctx),
+// then runs the long-lived tunnel under pc.daemon.lifecycleCtx() so returning from an IPC
+// call never cancels the tunnel!
+func (pc *peerController) attachHandshakedConn(
+	dialCtx context.Context,
+	tc *tls.Conn,
+	addr string,
+	peer config.PeerRecord,
+	hardReset bool,
+	tier string,
+	fromAutoLoop bool,
+) (PeerStatus, error) {
+	if fromAutoLoop && pc.manualPause.Load() {
+		_ = tc.Close()
+		return pc.status(), errors.New("paused manually")
+	}
+
+	_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
+	if d, ok := dialCtx.Deadline(); ok {
+		_ = tc.SetDeadline(d)
+	}
+	err := proto.WriteJSON(tc, proto.FrameHello, proto.HelloMsg{
+		Version:   proto.ProtocolVersion,
+		NodeID:    pc.daemon.id.NodeID,
+		Name:      pc.daemon.masterName(),
+		HardReset: hardReset,
+	})
+	if err != nil {
+		_ = tc.Close()
+		return PeerStatus{}, err
+	}
+	typ, payload, err := proto.ReadFrameLimit(tc, 64<<10)
+	if err != nil {
+		_ = tc.Close()
+		return PeerStatus{}, fmt.Errorf("read hello ack: %w", err)
+	}
+	if typ != proto.FrameHelloAck {
+		_ = tc.Close()
+		return PeerStatus{}, fmt.Errorf("unexpected frame %d waiting for hello ack", typ)
+	}
+	var ack proto.HelloAckMsg
+	if err := proto.UnmarshalJSON(payload, &ack); err != nil {
+		_ = tc.Close()
+		return PeerStatus{}, err
+	}
+	if !ack.OK {
+		_ = tc.Close()
+		return PeerStatus{}, fmt.Errorf("slave rejected connection: %s", ack.ErrorMessage)
+	}
+	if ack.Version != proto.ProtocolVersion {
+		_ = tc.Close()
+		return PeerStatus{}, fmt.Errorf("protocol version mismatch (master=%d slave=%d)", proto.ProtocolVersion, ack.Version)
+	}
+	_ = tc.SetDeadline(time.Time{})
+
+	if fromAutoLoop && pc.manualPause.Load() {
+		_ = tc.Close()
+		return pc.status(), errors.New("paused manually")
+	}
+
+	sess := tunnel.NewSession(tc, tunnel.Options{
+		PingInterval: pc.daemon.opts.PingInterval,
+		PongTimeout:  pc.daemon.opts.PongTimeout,
+		SendPings:    true,
+		OnLeave: func(msg proto.LeaveMsg) {
+			pc.daemon.router.onPeerLeave(peer.NodeID, kvm.ParseEdge(msg.Edge), msg.Pos)
+		},
+		OnClipboard: func(text string) {
+			pc.daemon.router.onPeerClipboard(peer.NodeID, text)
+		},
+		OnScreenInfo: func(msg proto.ScreenInfoMsg) {
+			pc.mu.Lock()
+			pc.screenW = msg.Width
+			pc.screenH = msg.Height
+			pc.osName = msg.OS
+			pc.mu.Unlock()
+		},
+		OnStatus: func(st proto.StatusMsg) {
+			pc.mu.Lock()
+			pc.inputReady = st.InputReady
+			if st.ScreenWidth > 0 {
+				pc.screenW = st.ScreenWidth
+			}
+			if st.ScreenHeight > 0 {
+				pc.screenH = st.ScreenHeight
+			}
+			if st.LastError != "" {
+				pc.lastError = st.LastError
+			}
+			pc.mu.Unlock()
+		},
+	})
+
+	host, portStr, _ := net.SplitHostPort(addr)
+	port, _ := strconv.Atoi(portStr)
+	// Always store the resolved remote IP in LastIP, preserving Hostname separately for L2 recovery.
+	saveIP := host
+	if net.ParseIP(host) == nil {
+		if rHost, _, rerr := net.SplitHostPort(tc.RemoteAddr().String()); rerr == nil && net.ParseIP(rHost) != nil {
+			saveIP = rHost
+		}
+	}
+
+	// Atomically swap session so concurrent attaches can never leak an orphaned running session.
+	pc.mu.Lock()
+	oldSess := pc.sess
+	pc.sess = sess
+	pc.state = "connected"
+	pc.connectedAddr = addr
+	pc.recoveryTier = tier
+	pc.osName = ack.OS
+	pc.screenW = ack.ScreenWidth
+	pc.screenH = ack.ScreenHeight
+	pc.inputReady = ack.InputReady
+	pc.lastError = ack.ErrorMessage
+	pc.mu.Unlock()
+
+	if oldSess != nil {
+		oldSess.Close(errors.New("replaced by newer connection"))
+	}
+
+	pc.daemon.updatePeerEndpoint(peer.NodeID, saveIP, port, ack.Hostname, !fromAutoLoop)
+	pc.daemon.logger.Printf("connected to peer %q (%s) via %s (os=%s screen=%dx%d input_ready=%v)",
+		peer.Name, addr, tier, ack.OS, ack.ScreenWidth, ack.ScreenHeight, ack.InputReady)
+
+	runCtx := pc.daemon.lifecycleCtx()
+	go func(s *tunnel.Session) {
+		_ = s.Run(runCtx)
+		pc.mu.Lock()
+		isCurrent := pc.sess == s
+		if isCurrent {
+			pc.sess = nil
+			pc.state = "disconnected"
+			pc.connectedAddr = ""
+			pc.lastError = fmt.Sprintf("%v", s.Err())
+		}
+		pc.mu.Unlock()
+		if isCurrent {
+			pc.daemon.router.onPeerDisconnected(peer.NodeID)
+			pc.daemon.logger.Printf("peer %q disconnected: %v", peer.Name, s.Err())
+			if !pc.manualPause.Load() {
+				pc.wake()
+			}
+		}
+	}(sess)
+
+	return pc.status(), nil
+}
+
+func normalizeAddr(addr string, defaultPort int) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		if strings.TrimSpace(port) == "" {
+			return net.JoinHostPort(host, strconv.Itoa(defaultPort))
+		}
+		return addr
+	}
+	return net.JoinHostPort(strings.Trim(addr, "[]"), strconv.Itoa(defaultPort))
+}

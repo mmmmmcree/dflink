@@ -1,0 +1,114 @@
+# dflink
+
+**完全独立**、零 GUI、零第三方依赖、跨平台（Windows / macOS / Linux）的自研软件 KVM 工具。
+
+不依赖任何第三方 Go 模块（100% Go 标准库 + 各平台原生系统 API）。
+
+## 核心特性
+
+1. **主机主动发起连接（控制权在主机）**：
+   - 主机器（Master）主动向从属机（Slave `:24801`）建立 **TLS 1.3 + Ed25519 双向证书固定** 单连接（开启 `TCP_NODELAY`）。
+   - 所有鼠标/键盘/滚轮/剪贴板事件以 **紧凑二进制帧（3~5 字节）** 直接走该加密连接，低延迟且零 JSON 热点开销。
+   - 应用层高频心跳（`1.5s` ping / `4.5s` 超时判死链），断联时主机焦点**自动瞬时回到本机**，从属端**自动释放所有按键/鼠标**防止卡键。
+2. **IP 变了也无需再操作从属机**：
+   - 一次性安装服务 + 一次性配对后，主路径 `dflink reconnect` 与后台自动重连按层级恢复：
+     - `L0`：直连上次已知 IP
+     - `L1`：同局域网签名 UDP 广播发现（`:24802`，遍历每张活跃 IPv4 网卡的定向子网广播 + `255.255.255.255`）
+     - `L2`：实时重解析主机名（无旧 IP 缓存）
+     - `L3`（可选 `--scan`）：并发扫描本地 `/24` 网段并用 TLS 证书指纹确认身份
+3. **Fallback 路径**：
+   - 只要知道从属机 IP，在主机执行 `dflink connect <ip>` 即可直接恢复连接（自动通过 TLS 指纹识别已配对从属机，支持 `--hard-reset` 远程重置输入注入器）。
+4. **跨平台原生键鼠与剪贴板**：
+   - **Windows**（纯 Go，零 CGO）：`WH_MOUSE_LL` / `WH_KEYBOARD_LL` + `SendInput`（物理扫描码）+ 原生 UTF-16LE 剪贴板。
+   - **Linux**（纯 Go，零 CGO，支持 X11 与 Wayland）：`/dev/input/event*` (`evdev` + `EVIOCGRAB`) + `/dev/uinput` 虚拟键鼠 + `wl-clipboard`/`xclip`/`xsel`。
+   - **macOS**（原生 CoreGraphics CGO）：`CGEventTapCreate` + `CGEventPost` + `pbpaste`/`pbcopy`（支持 `--swap-cmd-ctrl` 跨 Win/Mac 互换 Ctrl 与 Cmd）。
+5. **应急退出与热键**：
+   - `ScrollLock` 或 `Ctrl + Alt + Shift + Esc`：强制立即释放远端控制回到主机本机。
+   - `Ctrl + Alt + 方向键`：按方向快速切换屏幕。
+
+---
+
+## 跨平台构建（无需 PowerShell / bash / Makefile）
+
+使用纯 Go 构建脚本 `scripts/build.go`，在 Windows / macOS / Linux 上命令完全一致：
+
+```bash
+# 构建全部 5 个平台目标到 dist/
+go run ./scripts/build.go
+
+# 仅构建当前系统原生二进制（在 macOS 上会自动启用 CGO_ENABLED=1 编译 CoreGraphics）
+go run ./scripts/build.go -target current
+
+# 构建指定目标
+go run ./scripts/build.go -target linux/amd64
+```
+
+> 说明：Windows 和 Linux 都是 100% 纯 Go 零 CGO，可在任意系统交叉编译出完整可用二进制。macOS 依赖 Apple CoreGraphics 系统框架，请在 macOS 上执行 `go run ./scripts/build.go -target current` 生成完整原生输入版二进制。
+
+---
+
+## 平台权限说明
+
+- **Windows**：从属机安装服务时若未以管理员运行，请按提示放行防火墙入站规则 TCP `24801`、UDP `24802`。
+- **Linux**：运行用户需具备 `/dev/uinput`（注入）与 `/dev/input/event*`（采集）权限：
+  ```bash
+  echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-dflink-uinput.rules
+  sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+  sudo usermod -aG input $USER
+  # 重新登录后生效
+  ```
+- **macOS**：首次运行需要在 *系统设置 → 隐私与安全性* 中同时授权 **辅助功能（Accessibility）** 和 **输入监控（Input Monitoring）** 给 `dflink`。
+
+---
+
+## 一次性初始化
+
+### 1. 从属机器（Slave）
+
+```bash
+dflink slave service install   # Windows 交互会话计划任务 / macOS LaunchAgent / Linux systemd --user
+dflink slave pair              # 开启 5 分钟单次配对窗口，打印 XXXX-XXXX 配对码
+```
+
+### 2. 主机器（Master）
+
+```bash
+dflink master service install
+
+# 同 Wi-Fi 自动通过签名广播配对（无需填 IP）：
+dflink pair XXXX-XXXX --position right
+
+# 如果目标从属机是 macOS 且主机是 Windows，可加 --swap-cmd-ctrl：
+# dflink pair XXXX-XXXX --position right --swap-cmd-ctrl
+
+# 如果 Wi-Fi 隔离了广播，可显式指定 IP：
+# dflink pair XXXX-XXXX --addr 192.168.1.50 --position right
+```
+
+---
+
+## 日常命令行管理（仅需在主机操作）
+
+```bash
+dflink status                               # 查看所有从属机状态、分辨率、RTT、当前焦点
+dflink reconnect                            # 自动按 L0 -> L1 -> L2 恢复所有断联机器
+dflink reconnect macbook --scan             # 启用 /24 网段并发扫描兜底
+dflink connect 192.168.1.88                 # Fallback：已知 IP 直接恢复连接
+dflink connect 192.168.1.88 --hard-reset    # 同时重置从属机输入注入器
+dflink focus macbook                        # 手动把键鼠焦点切到从属机
+dflink focus local                          # 手动把键鼠焦点切回本机
+dflink reset macbook --hard                 # 远程重置从属机输入注入器
+dflink discover                             # 广播探测在线的已配对从属机
+dflink layout set macbook left              # 修改屏幕相对位置
+dflink layout set macbook right --swap-cmd-ctrl=true
+dflink disconnect macbook                   # 暂停自动重连并断开
+```
+
+---
+
+## 测试
+
+```bash
+go vet ./...
+go test -v ./...
+```

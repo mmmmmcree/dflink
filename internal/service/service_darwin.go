@@ -1,0 +1,131 @@
+//go:build darwin
+
+package service
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func label(role string) string {
+	return "com.dflink." + role
+}
+
+func plistPath(role string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", label(role)+".plist"), nil
+}
+
+func xmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(s)
+}
+
+// Install writes a user LaunchAgent plist (Aqua GUI session, UTF-8 locale) and loads it with launchctl.
+func Install(opts Options) error {
+	role, err := validateRole(opts.Role)
+	if err != nil {
+		return err
+	}
+	pp, err := plistPath(role)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(pp), 0o755); err != nil {
+		return err
+	}
+	logDir := filepath.Join(opts.ConfigDir, "logs")
+	_ = os.MkdirAll(logDir, 0o700)
+	logFile := filepath.Join(logDir, role+".log")
+
+	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>%s</string>
+    <string>run</string>
+    <string>--config-dir</string>
+    <string>%s</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+    <key>LC_CTYPE</key>
+    <string>UTF-8</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>StandardOutPath</key>
+  <string>%s</string>
+  <key>StandardErrorPath</key>
+  <string>%s</string>
+</dict>
+</plist>
+`, label(role), xmlEscape(opts.BinaryPath), role, xmlEscape(opts.ConfigDir), xmlEscape(logFile), xmlEscape(logFile))
+
+	if err := os.WriteFile(pp, []byte(plist), 0o644); err != nil {
+		return err
+	}
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	_ = exec.Command("launchctl", "bootout", domain, pp).Run()
+
+	var lastOut []byte
+	var lastErr error
+	for i := 0; i < 3; i++ {
+		lastOut, lastErr = exec.Command("launchctl", "bootstrap", domain, pp).CombinedOutput()
+		if lastErr == nil {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return fmt.Errorf("launchctl bootstrap failed: %w\n%s", lastErr, strings.TrimSpace(string(lastOut)))
+}
+
+// Uninstall unloads and deletes the LaunchAgent plist.
+func Uninstall(role string) error {
+	r, err := validateRole(role)
+	if err != nil {
+		return err
+	}
+	pp, err := plistPath(r)
+	if err != nil {
+		return err
+	}
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	_ = exec.Command("launchctl", "bootout", domain, pp).Run()
+	if err := os.Remove(pp); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// Status checks launchctl status for the LaunchAgent.
+func Status(role string) (string, error) {
+	r, err := validateRole(role)
+	if err != nil {
+		return "", err
+	}
+	target := fmt.Sprintf("gui/%d/%s", os.Getuid(), label(r))
+	out, err := exec.Command("launchctl", "print", target).CombinedOutput()
+	if err != nil {
+		return "not installed / not loaded", nil
+	}
+	return strings.TrimSpace(string(out)), nil
+}
