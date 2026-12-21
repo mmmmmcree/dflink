@@ -58,9 +58,10 @@ type StatusSnapshot struct {
 	ScreenWidth     int                    `json:"screen_width"`
 	ScreenHeight    int                    `json:"screen_height"`
 	CoordScale      float64                `json:"coord_scale,omitempty"`
-	InputReady      bool                   `json:"input_ready"`
-	Elevated        *bool                  `json:"elevated,omitempty"`
-	InputError      string                 `json:"input_error,omitempty"`
+	InputReady       bool                   `json:"input_ready"`
+	Elevated         *bool                  `json:"elevated,omitempty"`
+	System           *bool                  `json:"system,omitempty"`
+	InputError       string                 `json:"input_error,omitempty"`
 	MasterConnected  bool                   `json:"master_connected"`
 	ConnectedMaster  string                 `json:"connected_master,omitempty"`
 	RemoteControlled bool                   `json:"remote_controlled,omitempty"`
@@ -347,6 +348,14 @@ func (a *Agent) injectorElevated() *bool {
 	return nil
 }
 
+func (a *Agent) injectorSystem() *bool {
+	if sp, ok := a.injector.(kvm.SystemPrivilegeProvider); ok {
+		v := sp.IsSystem()
+		return &v
+	}
+	return nil
+}
+
 // Status returns a snapshot of the slave state.
 func (a *Agent) Status() StatusSnapshot {
 	b := a.injector.ScreenBounds()
@@ -355,6 +364,7 @@ func (a *Agent) Status() StatusSnapshot {
 		diagErr = dp.LastInputError()
 	}
 	elev := a.injectorElevated()
+	sys := a.injectorSystem()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	inputErr := a.inputErr
@@ -380,6 +390,7 @@ func (a *Agent) Status() StatusSnapshot {
 		CoordScale:      a.injector.CoordScale(),
 		InputReady:      a.inputReady,
 		Elevated:        elev,
+		System:          sys,
 		InputError:      inputErr,
 		MasterConnected:  a.activeSess != nil && !a.activeSess.IsClosed(),
 		ConnectedMaster:  a.activeMasterID,
@@ -686,6 +697,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	b := a.injector.ScreenBounds()
 	coordScale := a.injector.CoordScale()
 	elev := a.injectorElevated()
+	sys := a.injectorSystem()
 	ack := proto.HelloAckMsg{
 		OK:           true,
 		Version:      proto.ProtocolVersion,
@@ -699,6 +711,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		CoordScale:   coordScale,
 		InputReady:   a.isInputReady(),
 		Elevated:     elev,
+		System:       sys,
 	}
 	if resetErr != nil {
 		ack.ErrorMessage = resetErr.Error()
@@ -849,6 +862,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 							ScreenWidth:  curB.W,
 							ScreenHeight: curB.H,
 							Elevated:     elev,
+							System:       sys,
 							LastError:    curErr,
 						})
 					}

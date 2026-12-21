@@ -2,6 +2,7 @@ package slave
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"time"
 
@@ -236,6 +237,10 @@ func (q *slaveInputQueue) pop() (slaveQueueItem, bool) {
 }
 
 func (q *slaveInputQueue) run(ctx context.Context) {
+	// Pin consumer to a dedicated windowless OS thread so Windows SetThreadDesktop
+	// can seamlessly follow Default <-> Winlogon (UAC / Lock Screen) switches.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	defer close(q.done)
 	for {
 		for {

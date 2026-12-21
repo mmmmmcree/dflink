@@ -61,3 +61,16 @@ func TestWindowsStructSizesAndScreenRect(t *testing.T) {
 	clip, hasClip := winGetClipCursor()
 	t.Logf("virtual screen bounds: %+v clip=%+v (ok=%v) mouseSpeed=%d", rect, clip, hasClip, winGetMouseSpeed())
 }
+
+func TestWindowsDesktopSyncAndSystemCheck(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var h uintptr
+	defer func() { winCloseDesktopHandle(h) }()
+	name, switched, ok := winAttachThreadToInputDesktop(&h)
+	if !ok || name == "" {
+		t.Fatalf("expected winAttachThreadToInputDesktop to succeed, got name=%q switched=%v ok=%v", name, switched, ok)
+	}
+	t.Logf("desktop=%q switched=%v isSystem=%v", name, switched, winIsCurrentProcessSystem())
+}

@@ -3,6 +3,7 @@
 package kvm
 
 import (
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -41,6 +42,11 @@ var (
 	procClipCursor                    = modUser32.NewProc("ClipCursor")
 	procGetForegroundWindow           = modUser32.NewProc("GetForegroundWindow")
 	procGetWindowThreadProcessId      = modUser32.NewProc("GetWindowThreadProcessId")
+	procOpenInputDesktop              = modUser32.NewProc("OpenInputDesktop")
+	procGetThreadDesktop              = modUser32.NewProc("GetThreadDesktop")
+	procSetThreadDesktop              = modUser32.NewProc("SetThreadDesktop")
+	procCloseDesktop                  = modUser32.NewProc("CloseDesktop")
+	procGetUserObjectInformationW     = modUser32.NewProc("GetUserObjectInformationW")
 	procSystemParametersInfoW         = modUser32.NewProc("SystemParametersInfoW")
 	procOpenClipboard                 = modUser32.NewProc("OpenClipboard")
 	procCloseClipboard                = modUser32.NewProc("CloseClipboard")
@@ -62,6 +68,7 @@ var (
 
 	procOpenProcessToken    = modAdvapi32.NewProc("OpenProcessToken")
 	procGetTokenInformation = modAdvapi32.NewProc("GetTokenInformation")
+	procIsWellKnownSid      = modAdvapi32.NewProc("IsWellKnownSid")
 
 	procGetDeviceCaps = modGdi32.NewProc("GetDeviceCaps")
 
@@ -148,7 +155,12 @@ const (
 	spiGetMouseSpeed     = 0x0070
 
 	tokenQuery              = 0x0008
+	tokenUserClass          = 1
 	tokenElevationClass     = 20
+	winLocalSystemSid       = 22
+	uoiName                 = 2
+	desktopAccessAll        = 0x01FF
+	maximumAllowed          = 0x02000000
 	processQueryLimitedInfo = 0x1000
 	errAccessDenied         = syscall.Errno(5)
 )
@@ -303,6 +315,94 @@ func winIsCurrentProcessElevated() bool {
 		uintptr(unsafe.Pointer(&retLen)),
 	)
 	return r != 0 && elev != 0
+}
+
+func winIsCurrentProcessSystem() bool {
+	proc, _, _ := procGetCurrentProcess.Call()
+	var tok uintptr
+	r, _, _ := procOpenProcessToken.Call(proc, tokenQuery, uintptr(unsafe.Pointer(&tok)))
+	if r == 0 || tok == 0 {
+		return false
+	}
+	defer func() { _, _, _ = procCloseHandle.Call(tok) }()
+	var buf [256]byte
+	var retLen uint32
+	r, _, _ = procGetTokenInformation.Call(
+		tok,
+		tokenUserClass,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	if r == 0 || retLen < uint32(unsafe.Sizeof(uintptr(0))) {
+		return false
+	}
+	sid := *(*uintptr)(unsafe.Pointer(&buf[0]))
+	if sid == 0 {
+		return false
+	}
+	ok, _, _ := procIsWellKnownSid.Call(sid, winLocalSystemSid)
+	return ok != 0
+}
+
+func winDesktopName(hDesk uintptr) string {
+	if hDesk == 0 {
+		return ""
+	}
+	var buf [128]uint16
+	var needed uint32
+	r, _, _ := procGetUserObjectInformationW.Call(
+		hDesk,
+		uoiName,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)*2),
+		uintptr(unsafe.Pointer(&needed)),
+	)
+	if r == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:])
+}
+
+func winCloseDesktopHandle(h uintptr) {
+	if h != 0 {
+		_, _, _ = procCloseDesktop.Call(h)
+	}
+}
+
+// winAttachThreadToInputDesktop attaches the calling (windowless, OS-locked) thread
+// to the active input desktop (e.g. Default or Winlogon during UAC/lock screen).
+// Never closes handles returned by GetThreadDesktop.
+func winAttachThreadToInputDesktop(prevHandle *uintptr) (desktopName string, switched bool, ok bool) {
+	hInput, _, _ := procOpenInputDesktop.Call(0, 0, desktopAccessAll)
+	if hInput == 0 {
+		hInput, _, _ = procOpenInputDesktop.Call(0, 0, maximumAllowed)
+	}
+	if hInput == 0 {
+		return "", false, false
+	}
+	inName := winDesktopName(hInput)
+	tid, _, _ := procGetCurrentThreadId.Call()
+	hCur, _, _ := procGetThreadDesktop.Call(tid)
+	curName := winDesktopName(hCur)
+	if inName != "" && strings.EqualFold(inName, curName) {
+		_, _, _ = procCloseDesktop.Call(hInput)
+		return inName, false, true
+	}
+	r, _, _ := procSetThreadDesktop.Call(hInput)
+	if r == 0 {
+		_, _, _ = procCloseDesktop.Call(hInput)
+		return curName, false, false
+	}
+	if prevHandle != nil {
+		if *prevHandle != 0 {
+			_, _, _ = procCloseDesktop.Call(*prevHandle)
+		}
+		*prevHandle = hInput
+	} else {
+		_, _, _ = procCloseDesktop.Call(hInput)
+	}
+	return inName, true, true
 }
 
 func winIsForegroundBlockedByUIPI(selfElevated bool) bool {

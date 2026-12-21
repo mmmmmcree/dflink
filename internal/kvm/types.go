@@ -495,3 +495,9 @@ type DiagnosticsProvider interface {
 type ElevationProvider interface {
 	IsElevated() bool
 }
+
+// SystemPrivilegeProvider is optionally implemented by Injectors to report
+// whether the daemon is running as Windows LocalSystem (UAC/Winlogon capable).
+type SystemPrivilegeProvider interface {
+	IsSystem() bool
+}

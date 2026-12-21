@@ -22,6 +22,7 @@ func newFakeWinInjector(bounds Rect, startMs int64, getPos func() (int, int, boo
 		getBounds:      func() Rect { return bounds },
 		coordScaleFn:   func() float64 { return 1.0 },
 		isUIPIBlocked:  func() bool { return false },
+		syncDesktop:    func() (bool, bool) { return false, true },
 		nowMs:          func() int64 { return now },
 	}
 	in.bounds = bounds
@@ -373,5 +374,91 @@ func TestWinInjectorDetectsFrozenCursorDiagnostic(t *testing.T) {
 	}
 	if leaves != 0 {
 		t.Fatalf("expected no false leave for diagnostic-only frozen cursor, got %d", leaves)
+	}
+}
+
+func TestWinInjectorResyncsDesktopAndRecoversOnUAC(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	attached := false
+	sendCalls := 0
+	in, now := newFakeWinInjector(bounds, 1000,
+		func() (int, int, bool) {
+			if !attached {
+				return 0, 0, false
+			}
+			return 500, 500, true
+		},
+		func([]winInput) uint32 {
+			sendCalls++
+			return 1
+		},
+	)
+	syncCalls := 0
+	in.syncDesktop = func() (bool, bool) {
+		syncCalls++
+		if !attached {
+			attached = true
+			return true, true
+		}
+		return false, true
+	}
+
+	var leaves int
+	_ = in.Start(context.Background(), func(Edge, float64) { leaves++ })
+	attached = false // simulate UAC desktop switching right before Inject
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	in.mu.Lock()
+	in.vx, in.vy = 500, 500
+	in.mu.Unlock()
+	sendCalls = 0
+	attached = false
+	*now += winReturnCooldownMs
+
+	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -50, DY: 0})
+	if !attached {
+		t.Fatalf("expected syncDesktop to re-attach after GetCursorPos failed")
+	}
+	if got := in.LastInputError(); got != "" {
+		t.Fatalf("expected empty LastInputError after desktop recovery, got %q", got)
+	}
+	if leaves != 0 {
+		t.Fatalf("expected no false leave after desktop recovery, got %d", leaves)
+	}
+	if sendCalls != 1 {
+		t.Fatalf("expected 1 SendInput call after recovery, got %d", sendCalls)
+	}
+}
+
+func TestWinInjectorRetriesSendInputAfterDesktopSwitch(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	switched := false
+	sendCalls := 0
+	in, _ := newFakeWinInjector(bounds, 1000,
+		func() (int, int, bool) { return 500, 500, true },
+		func([]winInput) uint32 {
+			sendCalls++
+			if !switched {
+				return 0
+			}
+			return 1
+		},
+	)
+	in.syncDesktop = func() (bool, bool) {
+		if !switched {
+			switched = true
+			return true, true
+		}
+		return false, true
+	}
+
+	_ = in.Start(context.Background(), nil)
+	switched = false
+	sendCalls = 0
+	_ = in.Inject(InputEvent{Type: InputMouseButton, Button: ButtonLeft, Down: true})
+	if sendCalls != 2 {
+		t.Fatalf("expected SendInput retried once after desktop switch (2 calls), got %d", sendCalls)
+	}
+	if got := in.LastInputError(); got != "" {
+		t.Fatalf("expected empty LastInputError after retry succeeded, got %q", got)
 	}
 }

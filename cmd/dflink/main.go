@@ -573,7 +573,9 @@ func cmdSlave(args []string) error {
 		}
 		fmt.Printf("Slave: %s (%s) os=%s ver=%s screen=%dx%d\n", st.Name, st.NodeID, st.OS, st.Version, st.ScreenWidth, st.ScreenHeight)
 		elevStr := ""
-		if st.Elevated != nil {
+		if st.System != nil && *st.System {
+			elevStr = " | Admin: SYSTEM (UAC-ready)"
+		} else if st.Elevated != nil {
 			elevStr = fmt.Sprintf(" | Admin: %v", *st.Elevated)
 		}
 		fmt.Printf("Control port: %d | Discovery port: %d | Input ready: %v%s\n", st.ControlPort, st.DiscoveryPort, st.InputReady, elevStr)
@@ -586,6 +588,18 @@ func cmdSlave(args []string) error {
 		}
 		fmt.Printf("Master connected: %v%s | Trusted masters: %d | Pairing active: %v\n", st.MasterConnected, remoteStr, len(st.TrustedMasters), st.PairingActive)
 		return nil
+
+	case "service-host":
+		fs := flag.NewFlagSet("slave service-host", flag.ContinueOnError)
+		cfgDirFlag := fs.String("config-dir", "", "config directory")
+		if _, err := parseFlagsWithPositionals(fs, args[1:]); err != nil {
+			return err
+		}
+		dir, err := config.DefaultConfigDir(*cfgDirFlag)
+		if err != nil {
+			return err
+		}
+		return service.RunWindowsServiceHost("slave", dir)
 
 	case "service":
 		return cmdService("slave", args[1:])
@@ -757,7 +771,9 @@ func cmdStatus(args []string) error {
 			ver = "unknown"
 		}
 		peerAdmin := ""
-		if p.Elevated != nil {
+		if p.System != nil && *p.System {
+			peerAdmin = " admin=SYSTEM"
+		} else if p.Elevated != nil {
 			peerAdmin = fmt.Sprintf(" admin=%v", *p.Elevated)
 		}
 		fmt.Printf("  - %-14s os=%-7s ver=%-16s pos=%-7s state=%-12s addr=%-21s screen=%dx%d scale=%.2fx rtt=%dms input=%v%s tier=%s\n",
