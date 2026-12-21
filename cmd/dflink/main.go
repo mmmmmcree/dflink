@@ -18,6 +18,7 @@ import (
 	"dflink/internal/ipc"
 	"dflink/internal/master"
 	"dflink/internal/proto"
+	"dflink/internal/selfinstall"
 	"dflink/internal/service"
 	"dflink/internal/slave"
 )
@@ -38,6 +39,10 @@ func main() {
 		return
 	case "id":
 		err = cmdID(args)
+	case "install":
+		err = cmdInstall(args)
+	case "uninstall":
+		err = cmdUninstall(args)
 	case "master":
 		err = cmdMaster(args)
 	case "slave":
@@ -78,6 +83,8 @@ func printUsage() {
 
 Usage:
   dflink id [--config-dir DIR]
+  dflink install [--dir PATH] [--system] [--update-shell] [--no-path]
+  dflink uninstall [--dir PATH] [--system] [--no-path]
   dflink master run [--name NAME] [--headless] [--config-dir DIR]
   dflink master service <install|uninstall|status> [--config-dir DIR]
   dflink slave run [--name NAME] [--listen ADDR] [--config-dir DIR]
@@ -186,6 +193,70 @@ func cmdID(args []string) error {
 	fmt.Printf("fingerprint: %s\n", id.Fingerprint)
 	fmt.Printf("public_key:  %s\n", id.PublicKeyBase64())
 	fmt.Printf("config_dir:  %s\n", dir)
+	return nil
+}
+
+func cmdInstall(args []string) error {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	dirFlag := fs.String("dir", "", "custom install directory")
+	systemFlag := fs.Bool("system", false, "install system-wide (requires admin/root)")
+	updateShell := fs.Bool("update-shell", false, "unix: add PATH export block to shell profile if missing")
+	noPath := fs.Bool("no-path", false, "only copy binary without modifying PATH")
+	pos, err := parseFlagsWithPositionals(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected argument: %s", pos[0])
+	}
+	res, err := selfinstall.Install(selfinstall.Options{
+		Dir:         *dirFlag,
+		System:      *systemFlag,
+		UpdateShell: *updateShell,
+		NoPath:      *noPath,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Installed: %s\n", res.InstalledPath)
+	if res.PathUpdated {
+		fmt.Printf("PATH updated: %s\n", res.BinDir)
+	} else if res.AlreadyInPath {
+		fmt.Printf("PATH already contains: %s\n", res.BinDir)
+	}
+	if res.Note != "" {
+		fmt.Println(res.Note)
+	}
+	return nil
+}
+
+func cmdUninstall(args []string) error {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	dirFlag := fs.String("dir", "", "custom install directory")
+	systemFlag := fs.Bool("system", false, "uninstall system-wide copy")
+	noPath := fs.Bool("no-path", false, "only remove binary without modifying PATH")
+	pos, err := parseFlagsWithPositionals(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected argument: %s", pos[0])
+	}
+	res, err := selfinstall.Uninstall(selfinstall.Options{
+		Dir:    *dirFlag,
+		System: *systemFlag,
+		NoPath: *noPath,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Removed: %s\n", res.InstalledPath)
+	if res.PathUpdated {
+		fmt.Printf("Removed from PATH: %s\n", res.BinDir)
+	}
+	if res.Note != "" {
+		fmt.Println(res.Note)
+	}
 	return nil
 }
 
@@ -452,6 +523,13 @@ func cmdService(role string, args []string) error {
 			return err
 		}
 		fmt.Printf("dflink %s service installed and started (config_dir=%s)\n", role, dir)
+		if userDir, err := selfinstall.DefaultInstallDir(false); err == nil {
+			sysDir, _ := selfinstall.DefaultInstallDir(true)
+			exeDir := filepath.Dir(exe)
+			if !strings.EqualFold(exeDir, userDir) && (sysDir == "" || !strings.EqualFold(exeDir, sysDir)) {
+				fmt.Printf("tip: service points to %s; run `dflink install` first so it uses a stable installed path.\n", exe)
+			}
+		}
 		return nil
 	case "uninstall":
 		if err := service.Uninstall(role); err != nil {

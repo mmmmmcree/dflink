@@ -47,6 +47,26 @@ go run ./scripts/build.go -target linux/amd64
 
 ---
 
+## 注册 `dflink` 全局命令（推荐先执行）
+
+无需额外 `.ps1` / `.sh` 脚本，直接内置跨平台自注册子命令，也避免后台服务引用 `dist/` 或 `Downloads/` 等临时路径：
+
+```bash
+# 方式一（有 Go 环境）：一键编译当前平台并注册到 PATH
+go run ./scripts/build.go -install
+
+# 方式二（无 Go 环境，直接用单文件二进制自注册）：
+./dflink-windows-amd64.exe install                # 安装到 %LOCALAPPDATA%\dflink\bin 并写入用户 PATH（免管理员）
+./dflink-linux-amd64 install --update-shell       # 安装到 ~/.local/bin 并按需写入 shell 配置
+./dflink-darwin-arm64 install --update-shell      # 安装到 ~/.local/bin 并按需写入 shell 配置
+
+# 可选参数：--dir PATH 自定义目录，--system 系统级安装（需管理员/root），--no-path 仅复制二进制
+# 卸载：
+dflink uninstall
+```
+
+---
+
 ## 平台权限说明
 
 - **Windows**：从属机安装服务时若未以管理员运行，请按提示放行防火墙入站规则 TCP `24801`、UDP `24802`。

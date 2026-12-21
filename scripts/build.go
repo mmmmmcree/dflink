@@ -4,6 +4,7 @@
 //
 //	go run ./scripts/build.go                  # builds all targets into ./dist
 //	go run ./scripts/build.go -target current  # builds native binary for current host OS/arch
+//	go run ./scripts/build.go -install         # builds current target and registers `dflink` in PATH
 //	go run ./scripts/build.go -target linux/amd64
 package main
 
@@ -34,6 +35,10 @@ var allTargets = []target{
 func main() {
 	targetFlag := flag.String("target", "all", "build target: all | current | <os>/<arch>")
 	outDir := flag.String("out", "dist", "output directory")
+	doInstall := flag.Bool("install", false, "after building, register `dflink` command in PATH")
+	installDir := flag.String("install-dir", "", "optional custom install directory for -install")
+	installSystem := flag.Bool("system", false, "install system-wide when -install is set")
+	updateShell := flag.Bool("update-shell", false, "unix: update shell profile PATH when -install is set")
 	flag.Parse()
 
 	_, selfFile, _, ok := runtime.Caller(0)
@@ -51,8 +56,14 @@ func main() {
 		fatalf("mkdir %s: %v", resolvedOut, err)
 	}
 
-	targets := resolveTargets(*targetFlag)
+	spec := *targetFlag
+	if *doInstall && (strings.TrimSpace(spec) == "" || strings.EqualFold(strings.TrimSpace(spec), "all")) {
+		spec = "current"
+	}
+
+	targets := resolveTargets(spec)
 	built := make([]string, 0, len(targets))
+	var hostBinary string
 	for _, t := range targets {
 		cgo := "0"
 		if t.goos == "darwin" && runtime.GOOS == "darwin" {
@@ -75,6 +86,9 @@ func main() {
 		if t.goos == "darwin" && runtime.GOOS != "darwin" {
 			fmt.Printf("  note: cross-compiled %s with CGO_ENABLED=0 (network/CLI works; run `go run ./scripts/build.go -target current` on macOS for native CoreGraphics input)\n", t.output)
 		}
+		if t.goos == runtime.GOOS && t.goarch == runtime.GOARCH {
+			hostBinary = outPath
+		}
 		built = append(built, outPath)
 	}
 
@@ -82,6 +96,29 @@ func main() {
 	for _, p := range built {
 		if info, err := os.Stat(p); err == nil {
 			fmt.Printf("  %-30s %10d bytes\n", filepath.Base(p), info.Size())
+		}
+	}
+
+	if *doInstall {
+		if hostBinary == "" {
+			fatalf("-install requires building the host target (%s/%s)", runtime.GOOS, runtime.GOARCH)
+		}
+		args := []string{"install"}
+		if *installDir != "" {
+			args = append(args, "--dir", *installDir)
+		}
+		if *installSystem {
+			args = append(args, "--system")
+		}
+		if *updateShell {
+			args = append(args, "--update-shell")
+		}
+		fmt.Printf("\nInstalling CLI via %s %s\n", filepath.Base(hostBinary), strings.Join(args, " "))
+		cmd := exec.Command(hostBinary, args...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			fatalf("install failed: %v", err)
 		}
 	}
 }
