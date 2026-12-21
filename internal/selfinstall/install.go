@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const (
@@ -236,7 +237,12 @@ func CopyBinaryAtomic(src, dst string) error {
 	if err := os.Rename(tmpName, dst); err != nil {
 		oldPath := dst + ".old"
 		_ = os.Remove(oldPath)
-		if rerr := os.Rename(dst, oldPath); rerr != nil {
+		rerr := os.Rename(dst, oldPath)
+		if rerr != nil {
+			oldPath = fmt.Sprintf("%s.old.%d", dst, time.Now().UnixNano())
+			rerr = os.Rename(dst, oldPath)
+		}
+		if rerr != nil {
 			return fmt.Errorf("replace %s: %w (backup err: %v)", dst, err, rerr)
 		}
 		if rerr := os.Rename(tmpName, dst); rerr != nil {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,7 +21,7 @@ import (
 )
 
 const (
-	defaultAPIBaseURL = "https://api.github.com"
+	defaultWebBaseURL = "https://github.com"
 	maxBinarySize     = 128 << 20 // 128 MiB cap
 	maxMetaSize       = 4 << 20   // 4 MiB cap
 )
@@ -30,7 +31,8 @@ type Options struct {
 	CurrentVersion string
 	TargetVersion  string // empty = latest release
 	Repo           string // owner/repo (default version.DefaultRepo)
-	APIBaseURL     string // injectable for tests
+	WebBaseURL     string // default https://github.com (uses web redirect, no API rate limit)
+	APIBaseURL     string // optional GitHub REST API base URL override
 	TargetPath     string // empty = current running executable
 	CheckOnly      bool
 	Force          bool
@@ -170,16 +172,23 @@ func ParseSHA256Sums(text string) map[string]string {
 	return out
 }
 
-// CleanupOldBinary removes any leftover <exe>.old created by a previous Windows self-update.
+// CleanupOldBinary removes any leftover <exe>.old or <exe>.old.* created by previous Windows self-updates.
 func CleanupOldBinary() {
 	exe, err := os.Executable()
 	if err != nil {
 		return
 	}
 	_ = os.Remove(exe + ".old")
+	matches, err := filepath.Glob(exe + ".old.*")
+	if err == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
 }
 
-// Update checks GitHub Releases, verifies SHA256SUMS.txt, and atomically replaces the binary.
+// Update checks GitHub Releases (via web redirect by default to avoid anonymous API rate limits),
+// verifies SHA256SUMS.txt, and atomically replaces the binary.
 func Update(ctx context.Context, opts Options) (Result, error) {
 	curVer := strings.TrimSpace(opts.CurrentVersion)
 	if curVer == "" {
@@ -188,10 +197,6 @@ func Update(ctx context.Context, opts Options) (Result, error) {
 	repo := strings.TrimSpace(opts.Repo)
 	if repo == "" {
 		repo = version.DefaultRepo
-	}
-	baseURL := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
-	if baseURL == "" {
-		baseURL = defaultAPIBaseURL
 	}
 	client := opts.HTTPClient
 	if client == nil {
@@ -215,18 +220,24 @@ func Update(ctx context.Context, opts Options) (Result, error) {
 	}
 
 	asset := AssetName(runtime.GOOS, runtime.GOARCH)
-	relURL := fmt.Sprintf("%s/repos/%s/releases/latest", baseURL, repo)
-	if tv := strings.TrimSpace(opts.TargetVersion); tv != "" {
-		if !strings.HasPrefix(tv, "v") && !strings.HasPrefix(tv, "V") {
-			tv = "v" + tv
+	var rel *githubRelease
+	if apiBase := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/"); apiBase != "" {
+		relURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
+		if tv := normalizeTag(opts.TargetVersion); tv != "" {
+			relURL = fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBase, repo, tv)
 		}
-		relURL = fmt.Sprintf("%s/repos/%s/releases/tags/%s", baseURL, repo, tv)
+		rel, err = fetchRelease(ctx, client, relURL)
+	} else {
+		webBase := strings.TrimRight(strings.TrimSpace(opts.WebBaseURL), "/")
+		if webBase == "" {
+			webBase = defaultWebBaseURL
+		}
+		rel, err = resolveReleaseViaWeb(ctx, client, webBase, repo, opts.TargetVersion, asset)
 	}
-
-	rel, err := fetchRelease(ctx, client, relURL)
 	if err != nil {
 		return Result{}, err
 	}
+
 	res := Result{
 		CurrentVersion: curVer,
 		LatestVersion:  rel.TagName,
@@ -303,8 +314,80 @@ func Update(ctx context.Context, opts Options) (Result, error) {
 	return res, nil
 }
 
-func newGitHubRequest(ctx context.Context, method, url string, accept string) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, url, nil)
+func normalizeTag(tv string) string {
+	tv = strings.TrimSpace(tv)
+	if tv == "" {
+		return ""
+	}
+	if !strings.HasPrefix(tv, "v") && !strings.HasPrefix(tv, "V") {
+		tv = "v" + tv
+	}
+	return tv
+}
+
+// resolveReleaseViaWeb resolves the latest tag using github.com's 302 redirect (no REST API rate limit)
+// and builds direct release download URLs.
+func resolveReleaseViaWeb(ctx context.Context, baseClient *http.Client, webBase, repo, targetVersion, asset string) (*githubRelease, error) {
+	tag := normalizeTag(targetVersion)
+	if tag == "" {
+		latestURL := fmt.Sprintf("%s/%s/releases/latest", webBase, repo)
+		noRedirect := *baseClient
+		noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		req, err := newGitHubRequest(ctx, http.MethodGet, latestURL, "text/html")
+		if err != nil {
+			return nil, err
+		}
+		resp, err := noRedirect.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("query latest release %s: %w", latestURL, err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("latest release redirect returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if loc == "" {
+			return nil, fmt.Errorf("latest release redirect missing Location header from %s", latestURL)
+		}
+		parsed, err := url.Parse(loc)
+		if err != nil {
+			return nil, fmt.Errorf("invalid redirect Location %q: %w", loc, err)
+		}
+		cleanPath := strings.TrimRight(parsed.Path, "/")
+		if strings.HasSuffix(cleanPath, "/releases") {
+			return nil, fmt.Errorf("no published releases found for %s", repo)
+		}
+		const marker = "/releases/tag/"
+		idx := strings.Index(cleanPath, marker)
+		if idx < 0 {
+			return nil, fmt.Errorf("unexpected release redirect location %q", loc)
+		}
+		tag = strings.TrimSpace(cleanPath[idx+len(marker):])
+		if slash := strings.IndexByte(tag, '/'); slash >= 0 {
+			tag = tag[:slash]
+		}
+		if tag == "" {
+			return nil, fmt.Errorf("could not extract release tag from %q", loc)
+		}
+	}
+
+	dlBase := fmt.Sprintf("%s/%s/releases/download/%s", webBase, repo, url.PathEscape(tag))
+	return &githubRelease{
+		TagName: tag,
+		HTMLURL: fmt.Sprintf("%s/%s/releases/tag/%s", webBase, repo, url.PathEscape(tag)),
+		Assets: []githubAsset{
+			{Name: asset, BrowserDownloadURL: dlBase + "/" + asset},
+			{Name: "SHA256SUMS.txt", BrowserDownloadURL: dlBase + "/SHA256SUMS.txt"},
+		},
+	}, nil
+}
+
+func newGitHubRequest(ctx context.Context, method, reqURL string, accept string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -320,14 +403,14 @@ func newGitHubRequest(ctx context.Context, method, url string, accept string) (*
 	return req, nil
 }
 
-func fetchRelease(ctx context.Context, client *http.Client, url string) (*githubRelease, error) {
-	req, err := newGitHubRequest(ctx, http.MethodGet, url, "application/vnd.github+json")
+func fetchRelease(ctx context.Context, client *http.Client, reqURL string) (*githubRelease, error) {
+	req, err := newGitHubRequest(ctx, http.MethodGet, reqURL, "application/vnd.github+json")
 	if err != nil {
 		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("query release %s: %w", url, err)
+		return nil, fmt.Errorf("query release %s: %w", reqURL, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -344,8 +427,8 @@ func fetchRelease(ctx context.Context, client *http.Client, url string) (*github
 	return &rel, nil
 }
 
-func downloadBytes(ctx context.Context, client *http.Client, url string, limit int64) ([]byte, error) {
-	req, err := newGitHubRequest(ctx, http.MethodGet, url, "")
+func downloadBytes(ctx context.Context, client *http.Client, reqURL string, limit int64) ([]byte, error) {
+	req, err := newGitHubRequest(ctx, http.MethodGet, reqURL, "")
 	if err != nil {
 		return nil, err
 	}
@@ -367,11 +450,11 @@ func downloadBytes(ctx context.Context, client *http.Client, url string, limit i
 	return data, nil
 }
 
-func downloadToTemp(ctx context.Context, client *http.Client, url, dir string) (string, string, error) {
+func downloadToTemp(ctx context.Context, client *http.Client, reqURL, dir string) (string, string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", err
 	}
-	req, err := newGitHubRequest(ctx, http.MethodGet, url, "application/octet-stream")
+	req, err := newGitHubRequest(ctx, http.MethodGet, reqURL, "application/octet-stream")
 	if err != nil {
 		return "", "", err
 	}
@@ -421,7 +504,7 @@ func replaceBinary(tmpPath, targetPath string) error {
 		}
 		return nil
 	}
-	// Windows cannot overwrite a running executable directly; rename it to .old first.
+	// Windows cannot overwrite a running executable directly; rename it to .old (or .old.<ts> if locked).
 	if err := os.Rename(tmpPath, targetPath); err == nil {
 		return nil
 	}
@@ -430,8 +513,15 @@ func replaceBinary(tmpPath, targetPath string) error {
 	hadOrig := false
 	if err := os.Rename(targetPath, oldPath); err == nil {
 		hadOrig = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("rename running binary %s: %w", targetPath, err)
+	} else if errors.Is(err, os.ErrNotExist) {
+		// Nothing to back up.
+	} else {
+		oldPath = fmt.Sprintf("%s.old.%d", targetPath, time.Now().UnixNano())
+		if err2 := os.Rename(targetPath, oldPath); err2 == nil {
+			hadOrig = true
+		} else {
+			return fmt.Errorf("rename running binary %s: %w (fallback err: %v)", targetPath, err, err2)
+		}
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		if hadOrig {

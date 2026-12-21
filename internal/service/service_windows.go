@@ -26,6 +26,46 @@ func vbsQuote(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
+// stopRunningDaemon stops the scheduled task and any detached `dflink.exe <role> run`
+// process (including older binaries that predate IPC /v1/shutdown).
+func stopRunningDaemon(role, configDir string) {
+	if configDir != "" {
+		if cli, cerr := ipc.NewClient(configDir, role); cerr == nil {
+			var out map[string]bool
+			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+			_ = cli.Post(ctx, "/v1/shutdown", map[string]any{}, &out)
+			cancel()
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				var st map[string]any
+				pctx, pcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				gerr := cli.Get(pctx, "/v1/status", &st)
+				pcancel()
+				if gerr != nil {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}
+	_ = exec.Command("schtasks", "/End", "/TN", taskName(role)).Run()
+	ps := fmt.Sprintf(
+		"$self = %d; Get-CimInstance Win32_Process -Filter \"Name='dflink.exe'\" | Where-Object { $_.ProcessId -ne $self -and $_.CommandLine -match '\\b%s\\s+run\\b' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+		os.Getpid(), role,
+	)
+	_ = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps).Run()
+	time.Sleep(250 * time.Millisecond)
+}
+
+func isAdmin() bool {
+	ps := "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"
+	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps).Output()
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(out)), "true")
+}
+
 // Install registers a Windows Scheduled Task running at user logon in the interactive desktop
 // session via a hidden wscript.exe launcher (no black console window on the desktop).
 func Install(opts Options) error {
@@ -39,12 +79,21 @@ func Install(opts Options) error {
 		return fmt.Errorf("mkdir %s: %w", runtimeDir, err)
 	}
 
+	// Ensure any stale detached daemon process (possibly running an older binary) is stopped first.
+	stopRunningDaemon(role, cleanCfgDir)
+
 	// Launch console binary with window style 0 (hidden) via WScript.Shell.
 	innerCmd := fmt.Sprintf(`"%s" %s run --config-dir "%s"`, opts.BinaryPath, role, cleanCfgDir)
 	vbsPath := filepath.Join(runtimeDir, fmt.Sprintf("launch-%s.vbs", role))
 	vbsBody := fmt.Sprintf("Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run %s, 0, False\r\n", vbsQuote(innerCmd))
 	if err := os.WriteFile(vbsPath, []byte(vbsBody), 0o600); err != nil {
 		return fmt.Errorf("write launcher %s: %w", vbsPath, err)
+	}
+
+	admin := isAdmin()
+	runLevel := "Limited"
+	if admin {
+		runLevel = "Highest"
 	}
 
 	name := taskName(role)
@@ -55,10 +104,10 @@ $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument %s
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel %s
 Register-ScheduledTask -TaskName %s -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName %s
-`, psQuote(wscriptArgs), psQuote(name), psQuote(name))
+`, psQuote(wscriptArgs), runLevel, psQuote(name), psQuote(name))
 
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -66,6 +115,9 @@ Start-ScheduledTask -TaskName %s
 	}
 
 	if role == "slave" {
+		if !admin {
+			fmt.Println("NOTE: Installed with Limited privileges; if an elevated/Administrator window is focused on Slave, Windows UIPI blocks input injection. Re-run 'dflink slave service install' as Administrator to allow control over elevated windows.")
+		}
 		tcpPort := opts.ControlPort
 		if tcpPort <= 0 {
 			tcpPort = 24801
@@ -99,7 +151,7 @@ func Uninstall(role string) error {
 		return err
 	}
 	name := taskName(r)
-	_ = exec.Command("schtasks", "/End", "/TN", name).Run()
+	stopRunningDaemon(r, "")
 	out, err := exec.Command("schtasks", "/Delete", "/TN", name, "/F").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("delete scheduled task %s: %w\n%s", name, err, strings.TrimSpace(string(out)))
@@ -139,7 +191,8 @@ func IsInstalled(role string) bool {
 	return err == nil
 }
 
-// RestartIfInstalled gracefully shuts down a running daemon via IPC and restarts its Scheduled Task.
+// RestartIfInstalled gracefully shuts down a running daemon via IPC, stops any leftover
+// detached process, and restarts its Scheduled Task.
 func RestartIfInstalled(role string, configDir string) (bool, error) {
 	r, err := validateRole(role)
 	if err != nil {
@@ -148,28 +201,7 @@ func RestartIfInstalled(role string, configDir string) (bool, error) {
 	if !IsInstalled(r) {
 		return false, nil
 	}
-	if configDir != "" {
-		if cli, cerr := ipc.NewClient(configDir, r); cerr == nil {
-			var out map[string]bool
-			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-			_ = cli.Post(ctx, "/v1/shutdown", map[string]any{}, &out)
-			cancel()
-			// Wait briefly for the process to exit so the new binary launches cleanly.
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				var st map[string]any
-				pctx, pcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-				gerr := cli.Get(pctx, "/v1/status", &st)
-				pcancel()
-				if gerr != nil {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-		}
-	}
-	_ = exec.Command("schtasks", "/End", "/TN", taskName(r)).Run()
-	time.Sleep(200 * time.Millisecond)
+	stopRunningDaemon(r, configDir)
 	if out, err := exec.Command("schtasks", "/Run", "/TN", taskName(r)).CombinedOutput(); err != nil {
 		return false, fmt.Errorf("start scheduled task %s failed: %w\n%s", taskName(r), err, strings.TrimSpace(string(out)))
 	}

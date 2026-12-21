@@ -21,6 +21,7 @@ import (
 	"dflink/internal/ipc"
 	"dflink/internal/kvm"
 	"dflink/internal/proto"
+	"dflink/internal/version"
 )
 
 // Options configures a standalone Master Daemon.
@@ -41,6 +42,7 @@ type Options struct {
 type StatusSnapshot struct {
 	NodeID       string       `json:"node_id"`
 	Name         string       `json:"name"`
+	Version      string       `json:"version,omitempty"`
 	Fingerprint  string       `json:"fingerprint"`
 	ActiveFocus  string       `json:"active_focus"` // "local" or peer name
 	CaptureReady bool         `json:"capture_ready"`
@@ -246,6 +248,7 @@ func (d *Daemon) Status() StatusSnapshot {
 	return StatusSnapshot{
 		NodeID:       d.id.NodeID,
 		Name:         name,
+		Version:      version.String(),
 		Fingerprint:  d.id.Fingerprint,
 		ActiveFocus:  focusLabel,
 		CaptureReady: capReady,

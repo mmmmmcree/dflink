@@ -18,6 +18,7 @@ type HelloMsg struct {
 type HelloAckMsg struct {
 	OK           bool    `json:"ok"`
 	Version      int     `json:"version"`
+	AppVersion   string  `json:"app_version,omitempty"`
 	NodeID       string  `json:"node_id"`
 	Name         string  `json:"name"`
 	Hostname     string  `json:"hostname,omitempty"`

@@ -161,3 +161,100 @@ func TestUpdateRejectsBadChecksum(t *testing.T) {
 		t.Fatalf("old binary must remain untouched on checksum failure, got %q", got)
 	}
 }
+
+func newFakeWebReleaseServer(t *testing.T, tag string, payload []byte, hitAPI *bool) *httptest.Server {
+	t.Helper()
+	asset := AssetName(runtime.GOOS, runtime.GOARCH)
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/owner/repo/releases/latest" {
+			if hitAPI != nil {
+				*hitAPI = true
+			}
+			http.Error(w, "API rate limit exceeded", http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/owner/repo/releases/latest":
+			w.Header().Set("Location", srv.URL+"/owner/repo/releases/tag/"+tag)
+			w.WriteHeader(http.StatusFound)
+		case "/owner/repo/releases/download/" + tag + "/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", hexSum, asset)
+		case "/owner/repo/releases/download/" + tag + "/" + asset:
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestUpdateViaWebRedirectAvoidsGitHubAPI(t *testing.T) {
+	newBin := []byte("web-redirect-verified-binary")
+	hitAPI := false
+	srv := newFakeWebReleaseServer(t, "v0.4.0", newBin, &hitAPI)
+	target := filepath.Join(t.TempDir(), AssetName(runtime.GOOS, runtime.GOARCH))
+	if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Update(context.Background(), Options{
+		CurrentVersion: "v0.1.0",
+		Repo:           "owner/repo",
+		WebBaseURL:     srv.URL,
+		TargetPath:     target,
+	})
+	if err != nil {
+		t.Fatalf("web redirect update failed: %v", err)
+	}
+	if hitAPI {
+		t.Fatalf("expected zero calls to GitHub REST API")
+	}
+	if !res.Updated || !res.ChecksumOK || res.LatestVersion != "v0.4.0" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	got, _ := os.ReadFile(target)
+	if string(got) != string(newBin) {
+		t.Fatalf("unexpected binary content: %q", got)
+	}
+}
+
+func TestUpdateExplicitVersionSkipsDiscovery(t *testing.T) {
+	newBin := []byte("pinned-version-binary")
+	var srv *httptest.Server
+	asset := AssetName(runtime.GOOS, runtime.GOARCH)
+	sum := sha256.Sum256(newBin)
+	hexSum := hex.EncodeToString(sum[:])
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/owner/repo/releases/download/v0.2.5/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", hexSum, asset)
+		case "/owner/repo/releases/download/v0.2.5/" + asset:
+			_, _ = w.Write(newBin)
+		default:
+			t.Errorf("unexpected discovery request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	target := filepath.Join(t.TempDir(), asset)
+	res, err := Update(context.Background(), Options{
+		CurrentVersion: "v0.1.0",
+		TargetVersion:  "0.2.5",
+		Repo:           "owner/repo",
+		WebBaseURL:     srv.URL,
+		TargetPath:     target,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Updated || res.LatestVersion != "v0.2.5" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}

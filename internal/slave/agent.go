@@ -23,6 +23,7 @@ import (
 	"dflink/internal/kvm"
 	"dflink/internal/proto"
 	"dflink/internal/tunnel"
+	"dflink/internal/version"
 )
 
 const (
@@ -48,6 +49,7 @@ type StatusSnapshot struct {
 	NodeID          string                 `json:"node_id"`
 	Name            string                 `json:"name"`
 	OS              string                 `json:"os"`
+	Version         string                 `json:"version,omitempty"`
 	Fingerprint     string                 `json:"fingerprint"`
 	ListenAddr      string                 `json:"listen_addr"`
 	ControlPort     int                    `json:"control_port"`
@@ -336,8 +338,16 @@ func (a *Agent) Close() {
 // Status returns a snapshot of the slave state.
 func (a *Agent) Status() StatusSnapshot {
 	b := a.injector.ScreenBounds()
+	var diagErr string
+	if dp, ok := a.injector.(kvm.DiagnosticsProvider); ok {
+		diagErr = dp.LastInputError()
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	inputErr := a.inputErr
+	if inputErr == "" {
+		inputErr = diagErr
+	}
 	pairActive := a.pairToken != "" && time.Now().Before(a.pairExpiry)
 	pairExp := ""
 	if pairActive {
@@ -347,6 +357,7 @@ func (a *Agent) Status() StatusSnapshot {
 		NodeID:          a.id.NodeID,
 		Name:            a.cfg.Name,
 		OS:              runtime.GOOS,
+		Version:         version.String(),
 		Fingerprint:     a.id.Fingerprint,
 		ListenAddr:      a.cfg.ListenAddr,
 		ControlPort:     a.controlPort,
@@ -355,7 +366,7 @@ func (a *Agent) Status() StatusSnapshot {
 		ScreenHeight:    b.H,
 		CoordScale:      a.injector.CoordScale(),
 		InputReady:      a.inputReady,
-		InputError:      a.inputErr,
+		InputError:      inputErr,
 		MasterConnected: a.activeSess != nil && !a.activeSess.IsClosed(),
 		ConnectedMaster: a.activeMasterID,
 		PairingActive:   pairActive,
@@ -611,6 +622,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	ack := proto.HelloAckMsg{
 		OK:           true,
 		Version:      proto.ProtocolVersion,
+		AppVersion:   version.String(),
 		NodeID:       a.id.NodeID,
 		Name:         slaveName,
 		Hostname:     localHostname(),
@@ -728,7 +740,37 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	} else {
 		_ = sess.SendScreenInfo(proto.ScreenInfoMsg{Width: b.W, Height: b.H, OS: runtime.GOOS, CoordScale: coordScale})
 		a.logger.Printf("master %q (%s) connected from %s", trusted.Name, masterNodeID, tc.RemoteAddr())
+		diagDone := make(chan struct{})
+		if dp, ok := a.injector.(kvm.DiagnosticsProvider); ok {
+			go func() {
+				ticker := time.NewTicker(1 * time.Second)
+				defer ticker.Stop()
+				lastErr := ""
+				for {
+					select {
+					case <-diagDone:
+						return
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						curErr := dp.LastInputError()
+						if curErr == lastErr {
+							continue
+						}
+						lastErr = curErr
+						curB := a.injector.ScreenBounds()
+						_ = sess.SendStatus(proto.StatusMsg{
+							InputReady:   a.isInputReady(),
+							ScreenWidth:  curB.W,
+							ScreenHeight: curB.H,
+							LastError:    curErr,
+						})
+					}
+				}
+			}()
+		}
 		_ = sess.Run(ctx)
+		close(diagDone)
 	}
 
 	a.mu.Lock()

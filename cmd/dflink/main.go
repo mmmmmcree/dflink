@@ -93,17 +93,17 @@ func printUsage() {
 
 Usage:
   dflink version
-  dflink update [--check] [--version vX.Y.Z] [--repo owner/repo] [--force] [--no-restart] [--no-verify]
+  dflink update [--check] [--version vX.Y.Z] [--repo owner/repo] [--web-base-url URL] [--force] [--no-restart] [--no-verify]
   dflink id [--config-dir DIR]
-  dflink install [--dir PATH] [--system] [--update-shell] [--no-path]
+  dflink install [--dir PATH] [--system] [--update-shell] [--no-path] [--no-restart] [--config-dir DIR]
   dflink uninstall [--dir PATH] [--system] [--no-path]
   dflink master run [--name NAME] [--headless] [--config-dir DIR]
-  dflink master service <install|uninstall|status> [--config-dir DIR]
+  dflink master service <install|restart|uninstall|status> [--config-dir DIR]
   dflink slave run [--name NAME] [--listen ADDR] [--config-dir DIR]
   dflink slave pair [--ttl 5m] [--config-dir DIR]
   dflink slave status [--json] [--config-dir DIR]
   dflink slave trust --id ID --fp FP --pubkey B64 [--name NAME] [--config-dir DIR]
-  dflink slave service <install|uninstall|status> [--config-dir DIR]
+  dflink slave service <install|restart|uninstall|status> [--config-dir DIR]
 
 Master CLI commands (talk to running master daemon):
   dflink pair <token> [--addr IP[:PORT]] [--position right|left|up|down|x,y] [--name NAME] [--swap-cmd-ctrl] [--mouse-scale N] [--scroll-scale N] [--invert-scroll]
@@ -194,6 +194,7 @@ func cmdUpdate(args []string) error {
 	checkOnly := fs.Bool("check", false, "only check whether a newer release is available")
 	targetVer := fs.String("version", "", "install a specific release version (e.g. v0.2.0)")
 	repo := fs.String("repo", version.DefaultRepo, "GitHub repository (owner/repo)")
+	webBaseURL := fs.String("web-base-url", "", "optional GitHub web base URL/mirror (default https://github.com)")
 	force := fs.Bool("force", false, "reinstall even if current version matches latest")
 	noRestart := fs.Bool("no-restart", false, "do not restart installed master/slave services after updating")
 	noVerify := fs.Bool("no-verify", false, "skip SHA256SUMS.txt checksum verification")
@@ -212,6 +213,7 @@ func cmdUpdate(args []string) error {
 		CurrentVersion: version.Version,
 		TargetVersion:  *targetVer,
 		Repo:           *repo,
+		WebBaseURL:     *webBaseURL,
 		CheckOnly:      *checkOnly,
 		Force:          *force,
 		SkipChecksum:   *noVerify,
@@ -286,6 +288,8 @@ func cmdInstall(args []string) error {
 	systemFlag := fs.Bool("system", false, "install system-wide (requires admin/root)")
 	updateShell := fs.Bool("update-shell", false, "unix: add PATH export block to shell profile if missing")
 	noPath := fs.Bool("no-path", false, "only copy binary without modifying PATH")
+	noRestart := fs.Bool("no-restart", false, "do not restart installed master/slave services after installing")
+	cfgDirFlag := fs.String("config-dir", "", "config directory (used when restarting Windows services)")
 	pos, err := parseFlagsWithPositionals(fs, args)
 	if err != nil {
 		return err
@@ -307,6 +311,17 @@ func cmdInstall(args []string) error {
 		fmt.Printf("PATH updated: %s\n", res.BinDir)
 	} else if res.AlreadyInPath {
 		fmt.Printf("PATH already contains: %s\n", res.BinDir)
+	}
+	if !*noRestart {
+		dir, _ := config.DefaultConfigDir(*cfgDirFlag)
+		for _, role := range []string{"master", "slave"} {
+			restarted, rerr := service.RestartIfInstalled(role, dir)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to restart %s service: %v\n", role, rerr)
+			} else if restarted {
+				fmt.Printf("Restarted dflink %s service.\n", role)
+			}
+		}
 	}
 	if res.Note != "" {
 		fmt.Println(res.Note)
@@ -552,7 +567,7 @@ func cmdSlave(args []string) error {
 		if *jsonOut {
 			return printJSON(st)
 		}
-		fmt.Printf("Slave: %s (%s) os=%s screen=%dx%d\n", st.Name, st.NodeID, st.OS, st.ScreenWidth, st.ScreenHeight)
+		fmt.Printf("Slave: %s (%s) os=%s ver=%s screen=%dx%d\n", st.Name, st.NodeID, st.OS, st.Version, st.ScreenWidth, st.ScreenHeight)
 		fmt.Printf("Control port: %d | Discovery port: %d | Input ready: %v\n", st.ControlPort, st.DiscoveryPort, st.InputReady)
 		if st.InputError != "" {
 			fmt.Printf("Input error: %s\n", st.InputError)
@@ -569,7 +584,7 @@ func cmdSlave(args []string) error {
 
 func cmdService(role string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("expected subcommand: install | uninstall | status")
+		return fmt.Errorf("expected subcommand: install | restart | uninstall | status")
 	}
 	action := args[0]
 	fs := flag.NewFlagSet(role+" service "+action, flag.ContinueOnError)
@@ -616,6 +631,16 @@ func cmdService(role string, args []string) error {
 				fmt.Printf("tip: service points to %s; run `dflink install` first so it uses a stable installed path.\n", exe)
 			}
 		}
+		return nil
+	case "restart":
+		restarted, err := service.RestartIfInstalled(role, dir)
+		if err != nil {
+			return err
+		}
+		if !restarted {
+			return fmt.Errorf("dflink %s service is not installed", role)
+		}
+		fmt.Printf("dflink %s service restarted\n", role)
 		return nil
 	case "uninstall":
 		if err := service.Uninstall(role); err != nil {
@@ -702,7 +727,7 @@ func cmdStatus(args []string) error {
 	if *jsonOut {
 		return printJSON(st)
 	}
-	fmt.Printf("Master: %s (%s) | focus=%s | capture_ready=%v\n", st.Name, st.NodeID, st.ActiveFocus, st.CaptureReady)
+	fmt.Printf("Master: %s (%s) | ver=%s | focus=%s | capture_ready=%v\n", st.Name, st.NodeID, st.Version, st.ActiveFocus, st.CaptureReady)
 	if st.CaptureError != "" {
 		fmt.Printf("  capture_error: %s\n", st.CaptureError)
 	}
@@ -711,10 +736,14 @@ func cmdStatus(args []string) error {
 		return nil
 	}
 	for _, p := range st.Peers {
-		fmt.Printf("  - %-14s os=%-7s pos=%-7s state=%-12s addr=%-21s screen=%dx%d scale=%.2fx rtt=%dms input=%v tier=%s\n",
-			p.Name, p.OS, p.Position, p.State, fmt.Sprintf("%s:%d", p.LastIP, p.ControlPort),
+		ver := p.Version
+		if ver == "" {
+			ver = "unknown"
+		}
+		fmt.Printf("  - %-14s os=%-7s ver=%-16s pos=%-7s state=%-12s addr=%-21s screen=%dx%d scale=%.2fx rtt=%dms input=%v tier=%s\n",
+			p.Name, p.OS, ver, p.Position, p.State, fmt.Sprintf("%s:%d", p.LastIP, p.ControlPort),
 			p.ScreenWidth, p.ScreenHeight, p.EffectiveScale, p.RTTMs, p.InputReady, p.RecoveryTier)
-		if p.LastError != "" && p.State != "connected" {
+		if p.LastError != "" {
 			fmt.Printf("      last_error: %s\n", p.LastError)
 		}
 	}

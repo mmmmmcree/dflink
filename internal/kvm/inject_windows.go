@@ -41,6 +41,7 @@ type winInjector struct {
 	stuckEdge       Edge
 	stuckPush       float64
 	stuckStartMs    int64
+	lastInputErr    string
 	pressedKeys     map[uint16]struct{}
 	pressedButtons  map[uint8]struct{}
 
@@ -87,6 +88,14 @@ func (in *winInjector) CoordScale() float64 {
 	}
 	return 1.0
 }
+
+func (in *winInjector) LastInputError() string {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.lastInputErr
+}
+
+const winSendInputBlockedMsg = "Windows blocked SendInput (UIPI elevated foreground window, lock screen, or non-interactive desktop); run slave service as Administrator or focus a normal window"
 
 func virtualToWinAbs(x, y int, b Rect) (int32, int32) {
 	w := maxInt(b.W-1, 1)
@@ -225,6 +234,7 @@ func (in *winInjector) Inject(ev InputEvent) error {
 
 		if in.leaveMask != 0 && now >= in.cooldownEndMs {
 			if !ok {
+				in.lastInputErr = winSendInputBlockedMsg
 				// Lock screen / UAC / Secure Desktop: GetCursorPos fails, so escape on sustained outward push.
 				if outEdge == EdgeNone || outMag <= 0 {
 					in.stuckEdge = EdgeNone
@@ -316,6 +326,7 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		if sent == 0 {
 			// SendInput blocked (UIPI / Secure Desktop): accumulate outward push to allow escape.
 			in.mu.Lock()
+			in.lastInputErr = winSendInputBlockedMsg
 			if in.leaveMask != 0 && now >= in.cooldownEndMs && outEdge != EdgeNone && outMag > 0 {
 				if in.stuckEdge != outEdge {
 					in.stuckEdge = outEdge
@@ -341,6 +352,10 @@ func (in *winInjector) Inject(ev InputEvent) error {
 			if fireLeave {
 				onLeave(retEdge, leavePos)
 			}
+		} else {
+			in.mu.Lock()
+			in.lastInputErr = ""
+			in.mu.Unlock()
 		}
 
 	case InputMouseMoveAbs:
@@ -367,7 +382,14 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		in.mu.Unlock()
 		mi := buttonToWinMouseInput(ev.Button, ev.Down)
 		if mi.DwFlags != 0 {
-			sendFn([]winInput{makeMouseInput(mi)})
+			sent := sendFn([]winInput{makeMouseInput(mi)})
+			in.mu.Lock()
+			if sent == 0 {
+				in.lastInputErr = winSendInputBlockedMsg
+			} else {
+				in.lastInputErr = ""
+			}
+			in.mu.Unlock()
 		}
 
 	case InputMouseWheel:
@@ -402,7 +424,16 @@ func (in *winInjector) Inject(ev InputEvent) error {
 				DwFlags:   mouseEventFHWheel,
 			}))
 		}
-		sendFn(inputs)
+		if len(inputs) > 0 {
+			sent := sendFn(inputs)
+			in.mu.Lock()
+			if sent == 0 {
+				in.lastInputErr = winSendInputBlockedMsg
+			} else {
+				in.lastInputErr = ""
+			}
+			in.mu.Unlock()
+		}
 
 	case InputKey:
 		in.mu.Lock()
@@ -412,8 +443,17 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		} else {
 			delete(in.pressedKeys, code)
 		}
+		sendFn := in.sendInputs
 		in.mu.Unlock()
-		sendWinKey(code, ev.Down)
+		if sendWinKeyWith(sendFn, code, ev.Down) == 0 {
+			in.mu.Lock()
+			in.lastInputErr = winSendInputBlockedMsg
+			in.mu.Unlock()
+		} else {
+			in.mu.Lock()
+			in.lastInputErr = ""
+			in.mu.Unlock()
+		}
 	}
 	return nil
 }
@@ -450,10 +490,14 @@ func buttonToWinMouseInput(btn uint8, down bool) winMouseInput {
 	}
 }
 
-func sendWinKey(canon uint16, down bool) {
+func sendWinKey(canon uint16, down bool) uint32 {
+	return sendWinKeyWith(winSendInputs, canon, down)
+}
+
+func sendWinKeyWith(sendFn func([]winInput) uint32, canon uint16, down bool) uint32 {
 	scan, ext, ok := CanonicalToWinScan(canon)
 	if !ok {
-		return
+		return 1
 	}
 	flags := uint32(keyEventFScanCode)
 	if ext {
@@ -462,7 +506,7 @@ func sendWinKey(canon uint16, down bool) {
 	if !down {
 		flags |= keyEventFKeyUp
 	}
-	winSendInputs([]winInput{makeKeybdInput(winKeybdInput{
+	return sendFn([]winInput{makeKeybdInput(winKeybdInput{
 		WScan:   scan,
 		DwFlags: flags,
 	})})

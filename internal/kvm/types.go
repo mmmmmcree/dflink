@@ -483,3 +483,9 @@ type Clipboard interface {
 	ReadText() (string, error)
 	WriteText(text string) error
 }
+
+// DiagnosticsProvider is optionally implemented by Injectors to report runtime
+// input-injection failures (e.g. Windows UIPI blocking SendInput).
+type DiagnosticsProvider interface {
+	LastInputError() string
+}

@@ -25,6 +25,7 @@ type PeerStatus struct {
 	NodeID         string  `json:"node_id"`
 	Name           string  `json:"name"`
 	OS             string  `json:"os,omitempty"`
+	Version        string  `json:"version,omitempty"`
 	Position       string  `json:"position"`
 	PosX           int     `json:"pos_x"`
 	PosY           int     `json:"pos_y"`
@@ -67,6 +68,7 @@ type peerController struct {
 	recoveryTier  string
 	lastError     string
 	osName        string
+	appVersion    string
 	screenW       int
 	screenH       int
 	coordScale    float64
@@ -240,6 +242,7 @@ func (pc *peerController) status() PeerStatus {
 		NodeID:         peer.NodeID,
 		Name:           peer.Name,
 		OS:             pc.osName,
+		Version:        pc.appVersion,
 		Position:       config.FormatCoord(px, py),
 		PosX:           px,
 		PosY:           py,
@@ -519,9 +522,7 @@ func (pc *peerController) attachHandshakedConn(
 			if st.ScreenHeight > 0 {
 				pc.screenH = st.ScreenHeight
 			}
-			if st.LastError != "" {
-				pc.lastError = st.LastError
-			}
+			pc.lastError = st.LastError
 			pc.mu.Unlock()
 		},
 	})
@@ -544,6 +545,7 @@ func (pc *peerController) attachHandshakedConn(
 	pc.connectedAddr = addr
 	pc.recoveryTier = tier
 	pc.osName = ack.OS
+	pc.appVersion = ack.AppVersion
 	pc.screenW = ack.ScreenWidth
 	pc.screenH = ack.ScreenHeight
 	if ack.CoordScale > 0 {
