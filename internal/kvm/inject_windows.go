@@ -4,6 +4,7 @@ package kvm
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 )
@@ -17,13 +18,23 @@ type winInjector struct {
 	onLeave         func(edge Edge, normPos float64)
 	bounds          Rect
 	boundsUpdatedMs int64
-	returnEdge      Edge
+	leaveMask       uint8
 	swapCmdCtrl     bool
+	mouseScale      float64
+	scrollScale     float64
+	invertScroll    bool
+	wheelXRem       float64
+	wheelYRem       float64
+	vx              float64
+	vy              float64
+	posInitialized  bool
+	lastInjectMs    int64
 	cooldownEndMs   int64
 	lastCursorValid bool
 	lastCX          int
 	lastCY          int
-	stuckPush       int
+	stuckEdge       Edge
+	stuckPush       float64
 	stuckStartMs    int64
 	pressedKeys     map[uint16]struct{}
 	pressedButtons  map[uint8]struct{}
@@ -32,6 +43,7 @@ type winInjector struct {
 	setCursorPos func(x, y int)
 	sendInputs   func(inputs []winInput) uint32
 	getBounds    func() Rect
+	coordScaleFn func() float64
 	nowMs        func() int64
 }
 
@@ -40,12 +52,15 @@ func NewInjector(cfgW, cfgH int) Injector {
 	in := &winInjector{
 		cfgW:           cfgW,
 		cfgH:           cfgH,
+		mouseScale:     1.0,
+		scrollScale:    1.0,
 		pressedKeys:    make(map[uint16]struct{}),
 		pressedButtons: make(map[uint8]struct{}),
 		getCursorPos:   winGetCursorPos,
 		setCursorPos:   winSetCursorPos,
 		sendInputs:     winSendInputs,
 		getBounds:      GetVirtualScreenRect,
+		coordScaleFn:   GetCoordScale,
 		nowMs:          func() int64 { return time.Now().UnixMilli() },
 	}
 	in.bounds = in.effectiveBounds()
@@ -61,19 +76,29 @@ func (in *winInjector) effectiveBounds() Rect {
 	return b
 }
 
-func outwardDelta(edge Edge, dx, dy int) int {
-	switch edge {
-	case EdgeLeft:
-		return -dx
-	case EdgeRight:
-		return dx
-	case EdgeUp:
-		return -dy
-	case EdgeDown:
-		return dy
-	default:
-		return 0
+func (in *winInjector) CoordScale() float64 {
+	if in.coordScaleFn != nil {
+		return in.coordScaleFn()
 	}
+	return 1.0
+}
+
+func virtualToWinAbs(x, y int, b Rect) (int32, int32) {
+	w := maxInt(b.W-1, 1)
+	h := maxInt(b.H-1, 1)
+	ax := int(math.Round(float64(x-b.X) / float64(w) * 65535.0))
+	ay := int(math.Round(float64(y-b.Y) / float64(h) * 65535.0))
+	if ax < 0 {
+		ax = 0
+	} else if ax > 65535 {
+		ax = 65535
+	}
+	if ay < 0 {
+		ay = 0
+	} else if ay > 65535 {
+		ay = 65535
+	}
+	return int32(ax), int32(ay)
 }
 
 func movedOutward(edge Edge, prevX, prevY, curX, curY int) bool {
@@ -107,22 +132,43 @@ func (in *winInjector) ScreenBounds() Rect {
 	return in.bounds
 }
 
-func (in *winInjector) Enter(entryEdge Edge, normPos float64, returnEdge Edge, swapCmdCtrl bool) error {
+func (in *winInjector) Enter(p EnterParams) error {
 	b := in.effectiveBounds()
-	x, y := b.EdgeEntryPoint(entryEdge, normPos, winEdgeWarpInset)
+	x, y := b.EdgeEntryPoint(p.EntryEdge, p.NormPos, winEdgeWarpInset)
 	now := in.nowMs()
 	in.mu.Lock()
 	in.bounds = b
 	in.boundsUpdatedMs = now
-	in.returnEdge = returnEdge
-	in.swapCmdCtrl = swapCmdCtrl
+	in.leaveMask = EdgesToMask(p.LeaveEdges)
+	in.swapCmdCtrl = p.SwapCmdCtrl
+	in.mouseScale = NormalizeScale(p.MouseScale)
+	in.scrollScale = NormalizeScale(p.ScrollScale)
+	in.invertScroll = p.InvertScroll
+	in.wheelXRem = 0
+	in.wheelYRem = 0
+	in.vx = float64(x)
+	in.vy = float64(y)
+	in.posInitialized = true
+	in.lastInjectMs = now
 	in.cooldownEndMs = now + winReturnCooldownMs
+	in.stuckEdge = EdgeNone
 	in.stuckPush = 0
 	in.stuckStartMs = 0
 	in.lastCursorValid = false
 	setPos := in.setCursorPos
 	in.mu.Unlock()
 	setPos(x, y)
+	return nil
+}
+
+func (in *winInjector) UpdateConfig(cfg InjectorConfig) error {
+	in.mu.Lock()
+	in.leaveMask = EdgesToMask(cfg.LeaveEdges)
+	in.swapCmdCtrl = cfg.SwapCmdCtrl
+	in.mouseScale = NormalizeScale(cfg.MouseScale)
+	in.scrollScale = NormalizeScale(cfg.ScrollScale)
+	in.invertScroll = cfg.InvertScroll
+	in.mu.Unlock()
 	return nil
 }
 
@@ -133,6 +179,10 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		var retEdge Edge
 		var leavePos float64
 		var onLeave func(Edge, float64)
+		var absX, absY int32
+		var sendFn func([]winInput) uint32
+		var outEdge Edge
+		var outMag float64
 
 		now := in.nowMs()
 		in.mu.Lock()
@@ -142,62 +192,94 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		}
 		b := in.bounds
 		getPos := in.getCursorPos
-		sendFn := in.sendInputs
-		if in.returnEdge != EdgeNone && now >= in.cooldownEndMs {
-			cx, cy, ok := getPos()
-			out := outwardDelta(in.returnEdge, int(ev.DX), int(ev.DY))
+		sendFn = in.sendInputs
+		scale := in.mouseScale
+		if scale <= 0 {
+			scale = 1.0
+		}
+		sdx := float64(ev.DX) * scale
+		sdy := float64(ev.DY) * scale
+
+		cx, cy, ok := getPos()
+		if ok && (!in.posInitialized || now-in.lastInjectMs >= 250) {
+			// Resync virtual position after idle (e.g. local physical mouse moved) while preserving sub-pixel motion during active moves.
+			in.vx = float64(cx)
+			in.vy = float64(cy)
+			in.posInitialized = true
+		} else if !in.posInitialized {
+			mx, my := b.Center()
+			in.vx = float64(mx)
+			in.vy = float64(my)
+			in.posInitialized = true
+		}
+		in.lastInjectMs = now
+
+		nx := in.vx + sdx
+		ny := in.vy + sdy
+		outEdge, outMag = BestOutwardEdge(in.leaveMask, sdx, sdy)
+
+		if in.leaveMask != 0 && now >= in.cooldownEndMs {
 			if !ok {
 				// Lock screen / UAC / Secure Desktop: GetCursorPos fails, so escape on sustained outward push.
-				if out < 0 {
+				if outEdge == EdgeNone || outMag <= 0 {
+					in.stuckEdge = EdgeNone
 					in.stuckPush = 0
 					in.stuckStartMs = 0
-				} else if out > 0 {
-					in.stuckPush += out
+				} else {
+					if in.stuckEdge != outEdge {
+						in.stuckEdge = outEdge
+						in.stuckPush = 0
+					}
+					in.stuckPush += outMag
 					if in.stuckPush >= 40 && in.onLeave != nil {
 						fireLeave = true
-						retEdge = in.returnEdge
+						retEdge = outEdge
 						leavePos = 0.5
 						onLeave = in.onLeave
+						in.stuckEdge = EdgeNone
 						in.stuckPush = 0
 						in.stuckStartMs = 0
 						in.cooldownEndMs = now + winLeaveRetryCooldownMs
 					}
 				}
 			} else {
-				nx := cx + int(ev.DX)
-				ny := cy + int(ev.DY)
-				leave := (in.returnEdge == EdgeLeft && nx < b.X) ||
-					(in.returnEdge == EdgeRight && nx >= b.X+b.W) ||
-					(in.returnEdge == EdgeUp && ny < b.Y) ||
-					(in.returnEdge == EdgeDown && ny >= b.Y+b.H)
-				if leave && in.onLeave != nil {
+				hit := CheckLeaveEdge(in.leaveMask, b, nx, ny)
+				if hit != EdgeNone && in.onLeave != nil {
 					fireLeave = true
-					retEdge = in.returnEdge
-					leavePos = b.EdgeNormPos(retEdge, cx, cy)
+					retEdge = hit
+					leavePos = b.EdgeNormPos(retEdge, int(math.Round(in.vx)), int(math.Round(in.vy)))
 					onLeave = in.onLeave
+					in.stuckEdge = EdgeNone
 					in.stuckPush = 0
 					in.stuckStartMs = 0
-					// Keep returnEdge and retry after cooldown so a missed leave can never trap focus.
+					// Keep leaveMask and retry after cooldown so a missed leave can never trap focus.
 					in.cooldownEndMs = now + winLeaveRetryCooldownMs
 				} else {
 					// Detect cursor clamped on asymmetric multi-monitor wall, ClipCursor, or UIPI drop.
-					if out < 0 {
+					if outEdge == EdgeNone || outMag <= 0 {
+						in.stuckEdge = EdgeNone
 						in.stuckPush = 0
 						in.stuckStartMs = 0
-					} else if out > 0 {
-						if in.lastCursorValid && movedOutward(in.returnEdge, in.lastCX, in.lastCY, cx, cy) {
+					} else {
+						if in.lastCursorValid && movedOutward(outEdge, in.lastCX, in.lastCY, cx, cy) {
+							in.stuckEdge = EdgeNone
 							in.stuckPush = 0
 							in.stuckStartMs = 0
 						} else if in.lastCursorValid && len(in.pressedButtons) == 0 {
-							if in.stuckStartMs == 0 {
+							if in.stuckEdge != outEdge {
+								in.stuckEdge = outEdge
+								in.stuckPush = 0
+								in.stuckStartMs = now
+							} else if in.stuckStartMs == 0 {
 								in.stuckStartMs = now
 							}
-							in.stuckPush += out
+							in.stuckPush += outMag
 							if in.stuckPush >= 80 && now-in.stuckStartMs >= 150 && in.onLeave != nil {
 								fireLeave = true
-								retEdge = in.returnEdge
+								retEdge = outEdge
 								leavePos = b.EdgeNormPos(retEdge, cx, cy)
 								onLeave = in.onLeave
+								in.stuckEdge = EdgeNone
 								in.stuckPush = 0
 								in.stuckStartMs = 0
 								in.cooldownEndMs = now + winLeaveRetryCooldownMs
@@ -208,37 +290,46 @@ func (in *winInjector) Inject(ev InputEvent) error {
 				}
 			}
 		}
+
+		if !fireLeave {
+			in.vx = ClampFloat(nx, float64(b.X), float64(b.X+maxInt(b.W-1, 0)))
+			in.vy = ClampFloat(ny, float64(b.Y), float64(b.Y+maxInt(b.H-1, 0)))
+			absX, absY = virtualToWinAbs(int(math.Round(in.vx)), int(math.Round(in.vy)), b)
+		}
 		in.mu.Unlock()
 
 		if fireLeave {
 			onLeave(retEdge, leavePos)
 			return nil
 		}
+		// Absolute virtual-desktop injection bypasses Slave pointer acceleration curve (eliminates double acceleration).
 		sent := sendFn([]winInput{makeMouseInput(winMouseInput{
-			DX:      int32(ev.DX),
-			DY:      int32(ev.DY),
-			DwFlags: mouseEventFMove,
+			DX:      absX,
+			DY:      absY,
+			DwFlags: mouseEventFMove | mouseEventFAbsolute | mouseEventFVirtualDesk,
 		})})
 		if sent == 0 {
 			// SendInput blocked (UIPI / Secure Desktop): accumulate outward push to allow escape.
 			in.mu.Lock()
-			if in.returnEdge != EdgeNone && now >= in.cooldownEndMs {
-				out := outwardDelta(in.returnEdge, int(ev.DX), int(ev.DY))
-				if out > 0 {
-					in.stuckPush += out
-					if in.stuckPush >= 40 && in.onLeave != nil {
-						fireLeave = true
-						retEdge = in.returnEdge
-						if in.lastCursorValid {
-							leavePos = in.bounds.EdgeNormPos(retEdge, in.lastCX, in.lastCY)
-						} else {
-							leavePos = 0.5
-						}
-						onLeave = in.onLeave
-						in.stuckPush = 0
-						in.stuckStartMs = 0
-						in.cooldownEndMs = now + winLeaveRetryCooldownMs
+			if in.leaveMask != 0 && now >= in.cooldownEndMs && outEdge != EdgeNone && outMag > 0 {
+				if in.stuckEdge != outEdge {
+					in.stuckEdge = outEdge
+					in.stuckPush = 0
+				}
+				in.stuckPush += outMag
+				if in.stuckPush >= 40 && in.onLeave != nil {
+					fireLeave = true
+					retEdge = outEdge
+					if in.lastCursorValid {
+						leavePos = in.bounds.EdgeNormPos(retEdge, in.lastCX, in.lastCY)
+					} else {
+						leavePos = 0.5
 					}
+					onLeave = in.onLeave
+					in.stuckEdge = EdgeNone
+					in.stuckPush = 0
+					in.stuckStartMs = 0
+					in.cooldownEndMs = now + winLeaveRetryCooldownMs
 				}
 			}
 			in.mu.Unlock()
@@ -250,10 +341,15 @@ func (in *winInjector) Inject(ev InputEvent) error {
 	case InputMouseMoveAbs:
 		in.mu.Lock()
 		b := in.bounds
-		in.mu.Unlock()
 		x := b.X + int(float64(ev.NX)/65535.0*float64(maxInt(b.W-1, 0)))
 		y := b.Y + int(float64(ev.NY)/65535.0*float64(maxInt(b.H-1, 0)))
-		winSetCursorPos(x, y)
+		in.vx = float64(x)
+		in.vy = float64(y)
+		in.posInitialized = true
+		in.lastInjectMs = in.nowMs()
+		setPos := in.setCursorPos
+		in.mu.Unlock()
+		setPos(x, y)
 
 	case InputMouseButton:
 		in.mu.Lock()
@@ -262,27 +358,46 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		} else {
 			delete(in.pressedButtons, ev.Button)
 		}
+		sendFn := in.sendInputs
 		in.mu.Unlock()
 		mi := buttonToWinMouseInput(ev.Button, ev.Down)
 		if mi.DwFlags != 0 {
-			winSendInputs([]winInput{makeMouseInput(mi)})
+			sendFn([]winInput{makeMouseInput(mi)})
 		}
 
 	case InputMouseWheel:
+		in.mu.Lock()
+		scale := in.scrollScale
+		if scale <= 0 {
+			scale = 1.0
+		}
+		dir := 1.0
+		if in.invertScroll {
+			dir = -1.0
+		}
+		in.wheelYRem += float64(ev.DY) * scale * dir
+		in.wheelXRem += float64(ev.DX) * scale * dir
+		emitY := int32(math.Trunc(in.wheelYRem))
+		emitX := int32(math.Trunc(in.wheelXRem))
+		in.wheelYRem -= float64(emitY)
+		in.wheelXRem -= float64(emitX)
+		sendFn := in.sendInputs
+		in.mu.Unlock()
+
 		var inputs []winInput
-		if ev.DY != 0 {
+		if emitY != 0 {
 			inputs = append(inputs, makeMouseInput(winMouseInput{
-				MouseData: uint32(int32(ev.DY)),
+				MouseData: uint32(emitY),
 				DwFlags:   mouseEventFWheel,
 			}))
 		}
-		if ev.DX != 0 {
+		if emitX != 0 {
 			inputs = append(inputs, makeMouseInput(winMouseInput{
-				MouseData: uint32(int32(ev.DX)),
+				MouseData: uint32(emitX),
 				DwFlags:   mouseEventFHWheel,
 			}))
 		}
-		winSendInputs(inputs)
+		sendFn(inputs)
 
 	case InputKey:
 		in.mu.Lock()
@@ -360,7 +475,8 @@ func (in *winInjector) ReleaseAll() error {
 		btns = append(btns, b)
 		delete(in.pressedButtons, b)
 	}
-	// Preserve returnEdge across ReleaseAll so async leave/release races can never trap focus.
+	// Preserve leaveMask across ReleaseAll so async leave/release races can never trap focus.
+	in.stuckEdge = EdgeNone
 	in.stuckPush = 0
 	in.stuckStartMs = 0
 	in.lastCursorValid = false
@@ -381,7 +497,7 @@ func (in *winInjector) ReleaseAll() error {
 
 func (in *winInjector) Reset(_ context.Context) error {
 	in.mu.Lock()
-	in.returnEdge = EdgeNone
+	in.leaveMask = 0
 	in.mu.Unlock()
 	_ = in.ReleaseAll()
 	in.mu.Lock()
@@ -393,7 +509,7 @@ func (in *winInjector) Reset(_ context.Context) error {
 
 func (in *winInjector) Stop() error {
 	in.mu.Lock()
-	in.returnEdge = EdgeNone
+	in.leaveMask = 0
 	in.mu.Unlock()
 	return in.ReleaseAll()
 }

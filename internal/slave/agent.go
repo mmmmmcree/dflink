@@ -54,6 +54,7 @@ type StatusSnapshot struct {
 	DiscoveryPort   int                    `json:"discovery_port"`
 	ScreenWidth     int                    `json:"screen_width"`
 	ScreenHeight    int                    `json:"screen_height"`
+	CoordScale      float64                `json:"coord_scale,omitempty"`
 	InputReady      bool                   `json:"input_ready"`
 	InputError      string                 `json:"input_error,omitempty"`
 	MasterConnected bool                   `json:"master_connected"`
@@ -345,6 +346,7 @@ func (a *Agent) Status() StatusSnapshot {
 		DiscoveryPort:   a.cfg.DiscoveryPort,
 		ScreenWidth:     b.W,
 		ScreenHeight:    b.H,
+		CoordScale:      a.injector.CoordScale(),
 		InputReady:      a.inputReady,
 		InputError:      a.inputErr,
 		MasterConnected: a.activeSess != nil && !a.activeSess.IsClosed(),
@@ -598,6 +600,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	}
 
 	b := a.injector.ScreenBounds()
+	coordScale := a.injector.CoordScale()
 	ack := proto.HelloAckMsg{
 		OK:           true,
 		Version:      proto.ProtocolVersion,
@@ -607,6 +610,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		OS:           runtime.GOOS,
 		ScreenWidth:  b.W,
 		ScreenHeight: b.H,
+		CoordScale:   coordScale,
 		InputReady:   a.isInputReady(),
 	}
 	if resetErr != nil {
@@ -621,7 +625,26 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			a.mu.Lock()
 			a.activeEnterSeq = msg.Seq
 			a.mu.Unlock()
-			_ = a.injector.Enter(kvm.ParseEdge(msg.Edge), msg.Pos, kvm.ParseEdge(msg.ReturnEdge), msg.SwapCmdCtrl)
+			leaveEdges := parseLeaveEdges(msg.LeaveEdges, msg.ReturnEdge)
+			_ = a.injector.Enter(kvm.EnterParams{
+				EntryEdge:    kvm.ParseEdge(msg.Edge),
+				NormPos:      msg.Pos,
+				LeaveEdges:   leaveEdges,
+				SwapCmdCtrl:  msg.SwapCmdCtrl,
+				MouseScale:   msg.MouseScale,
+				ScrollScale:  msg.ScrollScale,
+				InvertScroll: msg.InvertScroll,
+			})
+		},
+		OnInputConfig: func(msg proto.InputConfigMsg) {
+			leaveEdges := parseLeaveEdges(msg.LeaveEdges, "")
+			_ = a.injector.UpdateConfig(kvm.InjectorConfig{
+				LeaveEdges:   leaveEdges,
+				SwapCmdCtrl:  msg.SwapCmdCtrl,
+				MouseScale:   msg.MouseScale,
+				ScrollScale:  msg.ScrollScale,
+				InvertScroll: msg.InvertScroll,
+			})
 		},
 		OnInput: func(ev kvm.InputEvent) {
 			_ = a.injector.Inject(ev)
@@ -675,7 +698,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	if err := sess.WriteJSON(proto.FrameHelloAck, ack); err != nil {
 		sess.Close(err)
 	} else {
-		_ = sess.SendScreenInfo(proto.ScreenInfoMsg{Width: b.W, Height: b.H, OS: runtime.GOOS})
+		_ = sess.SendScreenInfo(proto.ScreenInfoMsg{Width: b.W, Height: b.H, OS: runtime.GOOS, CoordScale: coordScale})
 		a.logger.Printf("master %q (%s) connected from %s", trusted.Name, masterNodeID, tc.RemoteAddr())
 		_ = sess.Run(ctx)
 	}
@@ -748,5 +771,30 @@ func (a *Agent) ipcMux() *http.ServeMux {
 		}
 		ipc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if !ipc.RequireMethod(w, r, http.MethodPost) {
+			return
+		}
+		ipc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			a.Close()
+		}()
+	})
 	return mux
+}
+
+func parseLeaveEdges(edges []string, fallback string) []kvm.Edge {
+	out := make([]kvm.Edge, 0, len(edges)+1)
+	for _, s := range edges {
+		if e := kvm.ParseEdge(s); e != kvm.EdgeNone {
+			out = append(out, e)
+		}
+	}
+	if len(out) == 0 && fallback != "" {
+		if e := kvm.ParseEdge(fallback); e != kvm.EdgeNone {
+			out = append(out, e)
+		}
+	}
+	return out
 }

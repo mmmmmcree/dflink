@@ -31,8 +31,9 @@ const (
 	FrameEnter      FrameType = 0x21
 	FrameLeave      FrameType = 0x22
 	FrameReleaseAll FrameType = 0x23
-	FrameClipboard  FrameType = 0x24
-	FrameScreenInfo FrameType = 0x25
+	FrameClipboard   FrameType = 0x24
+	FrameScreenInfo  FrameType = 0x25
+	FrameInputConfig FrameType = 0x26
 )
 
 const ClipboardFormatUTF8 byte = 0x01

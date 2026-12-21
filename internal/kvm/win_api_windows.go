@@ -11,9 +11,13 @@ import (
 var (
 	modUser32   = syscall.NewLazyDLL("user32.dll")
 	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
+	modGdi32    = syscall.NewLazyDLL("gdi32.dll")
 
 	procSetProcessDpiAwarenessContext = modUser32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware            = modUser32.NewProc("SetProcessDPIAware")
+	procGetDpiForSystem               = modUser32.NewProc("GetDpiForSystem")
+	procGetDC                         = modUser32.NewProc("GetDC")
+	procReleaseDC                     = modUser32.NewProc("ReleaseDC")
 	procGetSystemMetrics              = modUser32.NewProc("GetSystemMetrics")
 	procSetWindowsHookExW             = modUser32.NewProc("SetWindowsHookExW")
 	procUnhookWindowsHookEx           = modUser32.NewProc("UnhookWindowsHookEx")
@@ -39,6 +43,8 @@ var (
 	procGlobalFree         = modKernel32.NewProc("GlobalFree")
 	procGlobalSize         = modKernel32.NewProc("GlobalSize")
 	procRtlMoveMemory      = modKernel32.NewProc("RtlMoveMemory")
+
+	procGetDeviceCaps = modGdi32.NewProc("GetDeviceCaps")
 
 	dpiOnce sync.Once
 )
@@ -87,8 +93,12 @@ const (
 	mouseEventFMiddleUp   = 0x0040
 	mouseEventFXDown      = 0x0080
 	mouseEventFXUp        = 0x0100
-	mouseEventFWheel      = 0x0800
-	mouseEventFHWheel     = 0x1000
+	mouseEventFWheel       = 0x0800
+	mouseEventFHWheel      = 0x1000
+	mouseEventFVirtualDesk = 0x4000
+	mouseEventFAbsolute    = 0x8000
+
+	logPixelsX = 88
 
 	keyEventFExtendedKey = 0x0001
 	keyEventFKeyUp       = 0x0002
@@ -197,4 +207,27 @@ func winSendInputs(inputs []winInput) uint32 {
 func winKeyIsDown(vk int) bool {
 	r, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
 	return (uint16(r) & 0x8000) != 0
+}
+
+// GetCoordScale returns the system DPI scale factor relative to 96 DPI (e.g. 2.0 at 200% scaling).
+func GetCoordScale() float64 {
+	initDPIAwareness()
+	var dpi int
+	if err := procGetDpiForSystem.Find(); err == nil {
+		if r, _, _ := procGetDpiForSystem.Call(); r > 0 {
+			dpi = int(r)
+		}
+	}
+	if dpi == 0 {
+		if dc, _, _ := procGetDC.Call(0); dc != 0 {
+			if r, _, _ := procGetDeviceCaps.Call(dc, logPixelsX); r > 0 {
+				dpi = int(r)
+			}
+			_, _, _ = procReleaseDC.Call(0, dc)
+		}
+	}
+	if dpi <= 0 {
+		return 1.0
+	}
+	return ClampFloat(float64(dpi)/96.0, 0.5, 4.0)
 }

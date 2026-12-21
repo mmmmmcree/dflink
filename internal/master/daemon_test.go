@@ -542,6 +542,116 @@ func TestReleaseAllAndStaleLeaveCannotTrapFocus(t *testing.T) {
 	}, "current leave returns focus local")
 }
 
+func TestGridMultiHopSlaveToSlaveAndOriginFallback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sA, injA, _ := newTestSlave(t, t.TempDir())
+	if err := sA.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer sA.Close()
+
+	sB, injB, _ := newTestSlave(t, t.TempDir())
+	if err := sB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer sB.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), "")
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// Place SlaveA at (1,0) and SlaveB at (2,0) with Master at (0,0).
+	pA := sA.StartPairingWindow(2 * time.Minute)
+	if _, err := m.PairWithOptions(ctx, PairOptions{Token: pA.Token, Addr: sA.ControlAddr(), Position: "1,0", Name: "slaveA"}); err != nil {
+		t.Fatal(err)
+	}
+	pB := sB.StartPairingWindow(2 * time.Minute)
+	if _, err := m.PairWithOptions(ctx, PairOptions{Token: pB.Token, Addr: sB.ControlAddr(), Position: "2,0", Name: "slaveB"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Master -> right -> SlaveA (must have leave edges [left, right]).
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeRight, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "slaveA"
+	}, "master -> slaveA")
+	waitForCondition(t, 2*time.Second, func() bool {
+		e := injA.LastEnter()
+		return kvm.HasLeaveEdge(kvm.EdgesToMask(e.LeaveEdges), kvm.EdgeLeft) &&
+			kvm.HasLeaveEdge(kvm.EdgesToMask(e.LeaveEdges), kvm.EdgeRight)
+	}, "slaveA has left and right leave edges")
+
+	// SlaveA -> right -> SlaveB directly (Master stays remoteActive=true!).
+	injA.TriggerLeave(kvm.EdgeRight, 0.4)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "slaveB"
+	}, "slaveA -> slaveB direct hop")
+
+	// Verify input now routes to SlaveB.
+	injB.ClearEvents()
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyA, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return len(injB.Events()) >= 1
+	}, "input routes to slaveB after hop")
+
+	// Island fallback: disconnect bridge SlaveA while focused on SlaveB; leaving left returns to Master!
+	_ = m.Disconnect("slaveA")
+	waitForCondition(t, 2*time.Second, func() bool {
+		cfg := injB.LastConfig()
+		return kvm.HasLeaveEdge(kvm.EdgesToMask(cfg.LeaveEdges), kvm.EdgeLeft)
+	}, "slaveB keeps left fallback edge toward origin")
+	injB.TriggerLeave(kvm.EdgeLeft, 0.4)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local"
+	}, "slaveB island fallback returns focus to local master")
+}
+
+func TestAutoCoordScaleAndLiveMouseScaleUpdate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, inj, _ := newTestSlave(t, t.TempDir())
+	inj.SetCoordScale(1.0) // e.g. macOS Retina logical points
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), "")
+	mCap.SetCoordScale(2.0) // e.g. Windows 4K @ 200% DPI
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pResp := s.StartPairingWindow(2 * time.Minute)
+	if _, err := m.PairWithOptions(ctx, PairOptions{Token: pResp.Token, Addr: s.ControlAddr(), Position: "right", Name: "retina"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.FocusPeer("retina"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		e := inj.LastEnter()
+		return e.MouseScale > 0.49 && e.MouseScale < 0.51
+	}, "expected auto mouse_scale=0.5 (1.0/2.0)")
+
+	// Live hot-update multiplier to 1.4 -> effective scale = 0.5 * 1.4 = 0.7.
+	mult := 1.4
+	if err := m.SetLayout("retina", LayoutUpdate{MouseScale: &mult}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		cfg := inj.LastConfig()
+		return cfg.MouseScale > 0.69 && cfg.MouseScale < 0.71
+	}, "expected live updated mouse_scale=0.7")
+}
+
 func TestSlowClipboardDoesNotBlockLeave(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -3,11 +3,15 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"dflink/internal/ipc"
 )
 
 func taskName(role string) string {
@@ -123,4 +127,51 @@ func Status(role string) (string, error) {
 		return "", fmt.Errorf("query scheduled task %s failed: %s", name, strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// IsInstalled reports whether the Windows Scheduled Task for role exists.
+func IsInstalled(role string) bool {
+	r, err := validateRole(role)
+	if err != nil {
+		return false
+	}
+	err = exec.Command("schtasks", "/Query", "/TN", taskName(r)).Run()
+	return err == nil
+}
+
+// RestartIfInstalled gracefully shuts down a running daemon via IPC and restarts its Scheduled Task.
+func RestartIfInstalled(role string, configDir string) (bool, error) {
+	r, err := validateRole(role)
+	if err != nil {
+		return false, err
+	}
+	if !IsInstalled(r) {
+		return false, nil
+	}
+	if configDir != "" {
+		if cli, cerr := ipc.NewClient(configDir, r); cerr == nil {
+			var out map[string]bool
+			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+			_ = cli.Post(ctx, "/v1/shutdown", map[string]any{}, &out)
+			cancel()
+			// Wait briefly for the process to exit so the new binary launches cleanly.
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				var st map[string]any
+				pctx, pcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				gerr := cli.Get(pctx, "/v1/status", &st)
+				pcancel()
+				if gerr != nil {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}
+	_ = exec.Command("schtasks", "/End", "/TN", taskName(r)).Run()
+	time.Sleep(200 * time.Millisecond)
+	if out, err := exec.Command("schtasks", "/Run", "/TN", taskName(r)).CombinedOutput(); err != nil {
+		return false, fmt.Errorf("start scheduled task %s failed: %w\n%s", taskName(r), err, strings.TrimSpace(string(out)))
+	}
+	return true, nil
 }

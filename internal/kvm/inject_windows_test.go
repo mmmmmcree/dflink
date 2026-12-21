@@ -4,18 +4,23 @@ package kvm
 
 import (
 	"context"
+	"math"
 	"testing"
+	"unsafe"
 )
 
 func newFakeWinInjector(bounds Rect, startMs int64, getPos func() (int, int, bool), sendFn func([]winInput) uint32) (*winInjector, *int64) {
 	now := startMs
 	in := &winInjector{
+		mouseScale:     1.0,
+		scrollScale:    1.0,
 		pressedKeys:    make(map[uint16]struct{}),
 		pressedButtons: make(map[uint8]struct{}),
 		getCursorPos:   getPos,
 		setCursorPos:   func(int, int) {},
 		sendInputs:     sendFn,
 		getBounds:      func() Rect { return bounds },
+		coordScaleFn:   func() float64 { return 1.0 },
 		nowMs:          func() int64 { return now },
 	}
 	in.bounds = bounds
@@ -36,9 +41,13 @@ func TestWinInjectorReleaseAllPreservesReturnEdgeAndRetriesLeave(t *testing.T) {
 			leaves++
 		}
 	})
-	_ = in.Enter(EdgeLeft, 0.5, EdgeLeft, false)
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	// Sync vx near left edge so a -5 move crosses X=0.
+	in.mu.Lock()
+	in.vx = 2
+	in.mu.Unlock()
 
-	// ReleaseAll must NOT clear returnEdge.
+	// ReleaseAll must NOT clear leaveMask.
 	_ = in.ReleaseAll()
 
 	*now += winReturnCooldownMs
@@ -54,14 +63,14 @@ func TestWinInjectorReleaseAllPreservesReturnEdgeAndRetriesLeave(t *testing.T) {
 		t.Fatalf("expected leave suppressed during cooldown, got %d", leaves)
 	}
 
-	// After retry cooldown, returnEdge is still armed so leave retries reliably.
+	// After retry cooldown, leaveMask is still armed so leave retries reliably.
 	*now += winLeaveRetryCooldownMs
 	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -5, DY: 0})
 	if leaves != 2 {
 		t.Fatalf("expected retry leave after cooldown, got %d", leaves)
 	}
 
-	// Stop clears returnEdge.
+	// Stop clears leaveMask.
 	_ = in.Stop()
 	*now += winLeaveRetryCooldownMs
 	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -5, DY: 0})
@@ -83,7 +92,7 @@ func TestWinInjectorEscapesWhenCursorPosUnavailable(t *testing.T) {
 			leaves++
 		}
 	})
-	_ = in.Enter(EdgeLeft, 0.5, EdgeLeft, false)
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
 	*now += winReturnCooldownMs
 
 	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -20, DY: 0})
@@ -109,7 +118,7 @@ func TestWinInjectorEscapesWhenUIPIBlocksSendInput(t *testing.T) {
 			leaves++
 		}
 	})
-	_ = in.Enter(EdgeLeft, 0.5, EdgeLeft, false)
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
 	*now += winReturnCooldownMs
 
 	// First move records cursor position and adds outward push (30 < 40).
@@ -138,7 +147,10 @@ func TestWinInjectorEscapesWhenCursorClampedAtAsymmetricWall(t *testing.T) {
 			leaves++
 		}
 	})
-	_ = in.Enter(EdgeLeft, 0.5, EdgeLeft, false)
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	in.mu.Lock()
+	in.vx, in.vy = float64(cx), float64(cy)
+	in.mu.Unlock()
 	*now += winReturnCooldownMs
 
 	// Normal free leftward motion must NOT false-trigger.
@@ -159,5 +171,101 @@ func TestWinInjectorEscapesWhenCursorClampedAtAsymmetricWall(t *testing.T) {
 	}
 	if leaves != 1 {
 		t.Fatalf("expected leave when cursor clamped at wall on sustained outward push, got %d", leaves)
+	}
+}
+
+func TestWinInjectorAbsoluteMoveZeroDoubleAccelAndSubpixelScale(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	var lastFlags uint32
+	in, now := newFakeWinInjector(bounds, 1000,
+		func() (int, int, bool) { return 100, 100, true },
+		func(inputs []winInput) uint32 {
+			if len(inputs) == 1 && inputs[0].Type == inputMouse {
+				mi := *(*winMouseInput)(unsafe.Pointer(&inputs[0].Data[0]))
+				lastFlags = mi.DwFlags
+			}
+			return uint32(len(inputs))
+		},
+	)
+	_ = in.Start(context.Background(), nil)
+	_ = in.Enter(EnterParams{
+		EntryEdge:  EdgeLeft,
+		NormPos:    0.5,
+		LeaveEdges: []Edge{EdgeLeft},
+		MouseScale: 0.5,
+	})
+	in.mu.Lock()
+	in.vx, in.vy = 100, 100
+	in.mu.Unlock()
+
+	// Three 1px moves at 0.5x scale should accumulate smoothly to +1.5px (vx=101.5).
+	for i := 0; i < 3; i++ {
+		*now += 10
+		_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: 1, DY: 0})
+	}
+	wantFlags := uint32(mouseEventFMove | mouseEventFAbsolute | mouseEventFVirtualDesk)
+	if lastFlags != wantFlags {
+		t.Fatalf("expected absolute virtual-desk move flags %#x, got %#x", wantFlags, lastFlags)
+	}
+	in.mu.Lock()
+	vx := in.vx
+	in.mu.Unlock()
+	if math.Abs(vx-101.5) > 1e-6 {
+		t.Fatalf("expected sub-pixel accumulated vx=101.5, got %v", vx)
+	}
+}
+
+func TestWinInjectorMultiEdgeLeave(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	in, now := newFakeWinInjector(bounds, 1000,
+		func() (int, int, bool) { return 1915, 500, true },
+		func([]winInput) uint32 { return 1 },
+	)
+	var hitEdge Edge
+	_ = in.Start(context.Background(), func(edge Edge, _ float64) {
+		hitEdge = edge
+	})
+	_ = in.Enter(EnterParams{
+		EntryEdge:  EdgeLeft,
+		NormPos:    0.5,
+		LeaveEdges: []Edge{EdgeLeft, EdgeRight},
+	})
+	in.mu.Lock()
+	in.vx, in.vy = 1915, 500
+	in.mu.Unlock()
+	*now += winReturnCooldownMs
+
+	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: 10, DY: 0})
+	if hitEdge != EdgeRight {
+		t.Fatalf("expected right-edge leave, got %q", hitEdge)
+	}
+}
+
+func TestWinInjectorScrollScaleAndInvert(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	var gotDelta int32
+	in, _ := newFakeWinInjector(bounds, 1000,
+		func() (int, int, bool) { return 100, 100, true },
+		func(inputs []winInput) uint32 {
+			if len(inputs) == 1 && inputs[0].Type == inputMouse {
+				mi := *(*winMouseInput)(unsafe.Pointer(&inputs[0].Data[0]))
+				if mi.DwFlags == mouseEventFWheel {
+					gotDelta = int32(mi.MouseData)
+				}
+			}
+			return uint32(len(inputs))
+		},
+	)
+	_ = in.Start(context.Background(), nil)
+	_ = in.Enter(EnterParams{
+		EntryEdge:    EdgeLeft,
+		NormPos:      0.5,
+		LeaveEdges:   []Edge{EdgeLeft},
+		ScrollScale:  1.5,
+		InvertScroll: true,
+	})
+	_ = in.Inject(InputEvent{Type: InputMouseWheel, DY: 120})
+	if gotDelta != -180 {
+		t.Fatalf("expected scaled+inverted scroll delta -180, got %d", gotDelta)
 	}
 }

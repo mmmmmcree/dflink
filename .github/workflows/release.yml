@@ -46,8 +46,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="dev-${GITHUB_SHA::7}"
+          fi
           for t in ${{ matrix.targets }}; do
-            go run ./scripts/build.go -target "$t" -out dist
+            go run ./scripts/build.go -target "$t" -out dist -version "$VER"
           done
 
       - name: Verify macOS binary architectures

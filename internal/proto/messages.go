@@ -16,24 +16,37 @@ type HelloMsg struct {
 }
 
 type HelloAckMsg struct {
-	OK           bool   `json:"ok"`
-	Version      int    `json:"version"`
-	NodeID       string `json:"node_id"`
-	Name         string `json:"name"`
-	Hostname     string `json:"hostname,omitempty"`
-	OS           string `json:"os"`
-	ScreenWidth  int    `json:"screen_width"`
-	ScreenHeight int    `json:"screen_height"`
-	InputReady   bool   `json:"input_ready"`
-	ErrorMessage string `json:"error,omitempty"`
+	OK           bool    `json:"ok"`
+	Version      int     `json:"version"`
+	NodeID       string  `json:"node_id"`
+	Name         string  `json:"name"`
+	Hostname     string  `json:"hostname,omitempty"`
+	OS           string  `json:"os"`
+	ScreenWidth  int     `json:"screen_width"`
+	ScreenHeight int     `json:"screen_height"`
+	CoordScale   float64 `json:"coord_scale,omitempty"`
+	InputReady   bool    `json:"input_ready"`
+	ErrorMessage string  `json:"error,omitempty"`
 }
 
 type EnterMsg struct {
-	Edge        string  `json:"edge"`        // edge crossed on master (left|right|up|down)
-	Pos         float64 `json:"pos"`         // normalized 0..1 coordinate along edge
-	ReturnEdge  string  `json:"return_edge"` // edge on slave that returns to master
-	SwapCmdCtrl bool    `json:"swap_cmd_ctrl,omitempty"`
-	Seq         uint64  `json:"seq,omitempty"`
+	Edge         string   `json:"edge"`                  // edge crossed on slave (left|right|up|down)
+	Pos          float64  `json:"pos"`                   // normalized 0..1 coordinate along edge
+	ReturnEdge   string   `json:"return_edge"`           // legacy single edge on slave that returns to master
+	LeaveEdges   []string `json:"leave_edges,omitempty"` // all connected neighbor edges on slave
+	SwapCmdCtrl  bool     `json:"swap_cmd_ctrl,omitempty"`
+	MouseScale   float64  `json:"mouse_scale,omitempty"`
+	ScrollScale  float64  `json:"scroll_scale,omitempty"`
+	InvertScroll bool     `json:"invert_scroll,omitempty"`
+	Seq          uint64   `json:"seq,omitempty"`
+}
+
+type InputConfigMsg struct {
+	LeaveEdges   []string `json:"leave_edges,omitempty"`
+	SwapCmdCtrl  bool     `json:"swap_cmd_ctrl,omitempty"`
+	MouseScale   float64  `json:"mouse_scale,omitempty"`
+	ScrollScale  float64  `json:"scroll_scale,omitempty"`
+	InvertScroll bool     `json:"invert_scroll,omitempty"`
 }
 
 type LeaveMsg struct {
@@ -43,9 +56,10 @@ type LeaveMsg struct {
 }
 
 type ScreenInfoMsg struct {
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
-	OS     string `json:"os"`
+	Width      int     `json:"width"`
+	Height     int     `json:"height"`
+	OS         string  `json:"os"`
+	CoordScale float64 `json:"coord_scale,omitempty"`
 }
 
 type CmdResetMsg struct {

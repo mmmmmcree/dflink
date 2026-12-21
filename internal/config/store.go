@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,17 +20,93 @@ const (
 
 // PeerRecord stores a paired slave machine on the master side.
 type PeerRecord struct {
-	NodeID      string `json:"node_id"`
-	Name        string `json:"name"`
-	Fingerprint string `json:"fingerprint"`
-	PublicKey   string `json:"public_key"`
-	Position    string `json:"position,omitempty"` // left | right | up | down
-	SwapCmdCtrl bool   `json:"swap_cmd_ctrl,omitempty"`
-	LastIP      string `json:"last_ip,omitempty"`
-	ControlPort int    `json:"control_port"`
-	Hostname    string `json:"hostname,omitempty"`
-	Enabled     bool   `json:"enabled"`
-	LastSeen    string `json:"last_seen,omitempty"`
+	NodeID       string  `json:"node_id"`
+	Name         string  `json:"name"`
+	Fingerprint  string  `json:"fingerprint"`
+	PublicKey    string  `json:"public_key"`
+	Position     string  `json:"position,omitempty"` // canonical "(x,y)" or legacy left|right|up|down
+	PosX         *int    `json:"pos_x,omitempty"`
+	PosY         *int    `json:"pos_y,omitempty"`
+	SwapCmdCtrl  bool    `json:"swap_cmd_ctrl,omitempty"`
+	MouseScale   float64 `json:"mouse_scale,omitempty"`   // 0 = auto (1.0x multiplier on auto DPI scale)
+	ScrollScale  float64 `json:"scroll_scale,omitempty"`  // 0 = 1.0x default
+	InvertScroll bool    `json:"invert_scroll,omitempty"` // invert wheel direction
+	LastIP       string  `json:"last_ip,omitempty"`
+	ControlPort  int     `json:"control_port"`
+	Hostname     string  `json:"hostname,omitempty"`
+	Enabled      bool    `json:"enabled"`
+	LastSeen     string  `json:"last_seen,omitempty"`
+}
+
+// FormatCoord formats grid coordinates as "(x,y)".
+func FormatCoord(x, y int) string {
+	return fmt.Sprintf("(%d,%d)", x, y)
+}
+
+// ParsePosition parses either a direction alias (left|right|up|down) or a 2D coordinate
+// ("x,y", "(x,y)", "x:y") relative to Master at (0,0).
+// Right is (+1,0), left is (-1,0), up is (0,+1), down is (0,-1).
+func ParsePosition(s string) (x, y int, canonical string, err error) {
+	raw := strings.ToLower(strings.TrimSpace(s))
+	switch raw {
+	case "left":
+		return -1, 0, FormatCoord(-1, 0), nil
+	case "right":
+		return 1, 0, FormatCoord(1, 0), nil
+	case "up", "top":
+		return 0, 1, FormatCoord(0, 1), nil
+	case "down", "bottom":
+		return 0, -1, FormatCoord(0, -1), nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")") {
+		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	}
+	sep := ","
+	if !strings.Contains(trimmed, ",") && strings.Contains(trimmed, ":") {
+		sep = ":"
+	}
+	parts := strings.Split(trimmed, sep)
+	if len(parts) != 2 {
+		return 0, 0, "", fmt.Errorf("invalid position %q (expected left|right|up|down or x,y)", s)
+	}
+	px, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	py, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil {
+		return 0, 0, "", fmt.Errorf("invalid position %q (expected integer x,y coordinates)", s)
+	}
+	if px == 0 && py == 0 {
+		return 0, 0, "", errors.New("coordinate (0,0) is reserved for master")
+	}
+	if px < -100 || px > 100 || py < -100 || py > 100 {
+		return 0, 0, "", fmt.Errorf("coordinate (%d,%d) out of range [-100,100]", px, py)
+	}
+	return px, py, FormatCoord(px, py), nil
+}
+
+// Coord returns the peer's 2D grid coordinate relative to Master at (0,0).
+func (p PeerRecord) Coord() (int, int) {
+	if p.PosX != nil && p.PosY != nil && (*p.PosX != 0 || *p.PosY != 0) {
+		return *p.PosX, *p.PosY
+	}
+	if x, y, _, err := ParsePosition(p.Position); err == nil {
+		return x, y
+	}
+	return 1, 0
+}
+
+// SetCoord updates PosX, PosY, and canonical Position string.
+func (p *PeerRecord) SetCoord(x, y int) {
+	px, py := x, y
+	p.PosX = &px
+	p.PosY = &py
+	p.Position = FormatCoord(x, y)
+}
+
+// NormalizePeerCoords migrates legacy direction strings and populates PosX/PosY/Position.
+func NormalizePeerCoords(p *PeerRecord) {
+	x, y := p.Coord()
+	p.SetCoord(x, y)
 }
 
 // MasterConfig holds persistent master configuration.
@@ -96,6 +173,7 @@ func applyMasterDefaults(cfg *MasterConfig) {
 			cfg.Peers[i].ControlPort = cfg.ControlPort
 		}
 		cfg.Peers[i].Fingerprint = strings.ToLower(cfg.Peers[i].Fingerprint)
+		NormalizePeerCoords(&cfg.Peers[i])
 	}
 }
 

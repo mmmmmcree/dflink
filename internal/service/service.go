@@ -21,3 +21,10 @@ func validateRole(role string) (string, error) {
 	}
 	return r, nil
 }
+
+// Each platform file implements:
+//   func Install(opts Options) error
+//   func Uninstall(role string) error
+//   func Status(role string) (string, error)
+//   func IsInstalled(role string) bool
+//   func RestartIfInstalled(role string, configDir string) (restarted bool, err error)

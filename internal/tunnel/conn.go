@@ -31,14 +31,15 @@ type Options struct {
 	WriteTimeout time.Duration
 	SendPings    bool
 
-	OnInput      func(ev kvm.InputEvent)
-	OnEnter      func(msg proto.EnterMsg)
-	OnLeave      func(msg proto.LeaveMsg)
-	OnReleaseAll func()
-	OnClipboard  func(text string)
-	OnScreenInfo func(msg proto.ScreenInfoMsg)
-	OnCmdReset   func(msg proto.CmdResetMsg) proto.CmdResultMsg
-	OnStatus     func(msg proto.StatusMsg)
+	OnInput       func(ev kvm.InputEvent)
+	OnEnter       func(msg proto.EnterMsg)
+	OnLeave       func(msg proto.LeaveMsg)
+	OnReleaseAll  func()
+	OnInputConfig func(msg proto.InputConfigMsg)
+	OnClipboard   func(text string)
+	OnScreenInfo  func(msg proto.ScreenInfoMsg)
+	OnCmdReset    func(msg proto.CmdResetMsg) proto.CmdResultMsg
+	OnStatus      func(msg proto.StatusMsg)
 }
 
 // Session wraps a TLS 1.3 connection with length-prefixed framing, monotonic keepalive pings,
@@ -207,6 +208,11 @@ func (s *Session) SendReleaseAll() error {
 	return s.WriteFrame(proto.FrameReleaseAll, nil)
 }
 
+// SendInputConfig pushes updated leave edges and sensitivity settings to the focused slave.
+func (s *Session) SendInputConfig(msg proto.InputConfigMsg) error {
+	return s.WriteJSON(proto.FrameInputConfig, msg)
+}
+
 // SendClipboard syncs UTF-8 text to the peer clipboard.
 func (s *Session) SendClipboard(text string) error {
 	payload := proto.EncodeClipboardText(text)
@@ -345,6 +351,12 @@ func (s *Session) Run(ctx context.Context) error {
 		case proto.FrameReleaseAll:
 			if s.opts.OnReleaseAll != nil {
 				s.opts.OnReleaseAll()
+			}
+
+		case proto.FrameInputConfig:
+			var msg proto.InputConfigMsg
+			if err := proto.UnmarshalJSON(payload, &msg); err == nil && s.opts.OnInputConfig != nil {
+				s.opts.OnInputConfig(msg)
 			}
 
 		case proto.FrameClipboard:

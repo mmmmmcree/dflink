@@ -49,6 +49,10 @@ func (c *linuxCapturer) ScreenBounds() Rect {
 	return c.bounds
 }
 
+func (c *linuxCapturer) CoordScale() float64 {
+	return detectLinuxCoordScale()
+}
+
 func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) error {
 	cctx, cancel := context.WithCancel(ctx)
 	c.mu.Lock()

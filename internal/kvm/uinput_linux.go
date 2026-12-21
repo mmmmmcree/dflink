@@ -266,6 +266,17 @@ func detectLinuxScreenRect(cfgW, cfgH int) Rect {
 	return Rect{X: 0, Y: 0, W: 1920, H: 1080}
 }
 
+func detectLinuxCoordScale() float64 {
+	for _, key := range []string{"GDK_SCALE", "QT_SCALE_FACTOR"} {
+		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+			if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
+				return ClampFloat(v, 0.5, 4.0)
+			}
+		}
+	}
+	return 1.0
+}
+
 func parseWxH(s string) (int, int, bool) {
 	parts := strings.Split(s, "x")
 	if len(parts) != 2 {

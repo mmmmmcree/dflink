@@ -263,6 +263,7 @@ import "C"
 import (
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -335,6 +336,11 @@ func (m *macCapturer) ScreenBounds() Rect {
 		return *p
 	}
 	return macScreenRect()
+}
+
+// CoordScale returns 1.0 because CoreGraphics coordinates are already DPI-independent logical points.
+func (m *macCapturer) CoordScale() float64 {
+	return 1.0
 }
 
 func (m *macCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) error {
@@ -647,8 +653,13 @@ type macInjector struct {
 	lastInjectMs    int64
 	vx              float64
 	vy              float64
-	returnEdge      Edge
+	leaveMask       uint8
 	swapCmdCtrl     bool
+	mouseScale      float64
+	scrollScale     float64
+	invertScroll    bool
+	wheelXRem       float64
+	wheelYRem       float64
 	cooldownEndMs   int64
 	pressedKeys     map[uint16]struct{}
 	pressedButtons  map[uint8]struct{}
@@ -662,6 +673,8 @@ func NewInjector(cfgW, cfgH int) Injector {
 	in := &macInjector{
 		cfgW:           cfgW,
 		cfgH:           cfgH,
+		mouseScale:     1.0,
+		scrollScale:    1.0,
 		pressedKeys:    make(map[uint16]struct{}),
 		pressedButtons: make(map[uint8]struct{}),
 	}
@@ -693,20 +706,41 @@ func (m *macInjector) ScreenBounds() Rect {
 	return m.bounds
 }
 
-func (m *macInjector) Enter(entryEdge Edge, normPos float64, returnEdge Edge, swapCmdCtrl bool) error {
+// CoordScale returns 1.0 because CoreGraphics coordinates are already logical points.
+func (m *macInjector) CoordScale() float64 {
+	return 1.0
+}
+
+func (m *macInjector) Enter(p EnterParams) error {
 	b := m.effectiveBounds()
-	x, y := b.EdgeEntryPoint(entryEdge, normPos, macEdgeWarpInset)
+	x, y := b.EdgeEntryPoint(p.EntryEdge, p.NormPos, macEdgeWarpInset)
 	now := time.Now().UnixMilli()
 	m.mu.Lock()
 	m.bounds = b
 	m.boundsUpdatedMs = now
 	m.lastInjectMs = now
 	m.vx, m.vy = float64(x), float64(y)
-	m.returnEdge = returnEdge
-	m.swapCmdCtrl = swapCmdCtrl
+	m.leaveMask = EdgesToMask(p.LeaveEdges)
+	m.swapCmdCtrl = p.SwapCmdCtrl
+	m.mouseScale = NormalizeScale(p.MouseScale)
+	m.scrollScale = NormalizeScale(p.ScrollScale)
+	m.invertScroll = p.InvertScroll
+	m.wheelXRem = 0
+	m.wheelYRem = 0
 	m.cooldownEndMs = now + macReturnCooldownMs
 	m.mu.Unlock()
 	C.warpAndShowMacCursor(C.double(x), C.double(y))
+	return nil
+}
+
+func (m *macInjector) UpdateConfig(cfg InjectorConfig) error {
+	m.mu.Lock()
+	m.leaveMask = EdgesToMask(cfg.LeaveEdges)
+	m.swapCmdCtrl = cfg.SwapCmdCtrl
+	m.mouseScale = NormalizeScale(cfg.MouseScale)
+	m.scrollScale = NormalizeScale(cfg.ScrollScale)
+	m.invertScroll = cfg.InvertScroll
+	m.mu.Unlock()
 	return nil
 }
 
@@ -723,35 +757,38 @@ func (m *macInjector) Inject(ev InputEvent) error {
 		if now-m.lastInjectMs >= 250 {
 			var gx, gy C.double
 			if C.getMacCursorPos(&gx, &gy) != 0 {
-				sx, sy := b.ClampPoint(int(gx), int(gy))
-				m.vx, m.vy = float64(sx), float64(sy)
+				m.vx = ClampFloat(float64(gx), float64(b.X), float64(b.X+maxInt(b.W-1, 0)))
+				m.vy = ClampFloat(float64(gy), float64(b.Y), float64(b.Y+maxInt(b.H-1, 0)))
 			}
 		}
 		m.lastInjectMs = now
-		nx := m.vx + float64(ev.DX)
-		ny := m.vy + float64(ev.DY)
-		if m.returnEdge != EdgeNone && now >= m.cooldownEndMs {
-			leave := (m.returnEdge == EdgeLeft && int(nx) < b.X) ||
-				(m.returnEdge == EdgeRight && int(nx) >= b.X+b.W) ||
-				(m.returnEdge == EdgeUp && int(ny) < b.Y) ||
-				(m.returnEdge == EdgeDown && int(ny) >= b.Y+b.H)
-			if leave && m.onLeave != nil {
-				ret := m.returnEdge
-				pos := b.EdgeNormPos(ret, int(m.vx), int(m.vy))
+		scale := m.mouseScale
+		if scale <= 0 {
+			scale = 1.0
+		}
+		sdx := float64(ev.DX) * scale
+		sdy := float64(ev.DY) * scale
+		nx := m.vx + sdx
+		ny := m.vy + sdy
+		if m.leaveMask != 0 && now >= m.cooldownEndMs {
+			hit := CheckLeaveEdge(m.leaveMask, b, nx, ny)
+			if hit != EdgeNone && m.onLeave != nil {
+				pos := b.EdgeNormPos(hit, int(math.Round(m.vx)), int(math.Round(m.vy)))
 				cb := m.onLeave
-				// Keep returnEdge and retry after cooldown so a missed leave can never trap focus.
+				// Keep leaveMask and retry after cooldown so a missed leave can never trap focus.
 				m.cooldownEndMs = now + macLeaveRetryCooldownMs
 				m.mu.Unlock()
-				cb(ret, pos)
+				cb(hit, pos)
 				return nil
 			}
 		}
-		cx, cy := b.ClampPoint(int(nx), int(ny))
-		m.vx, m.vy = float64(cx), float64(cy)
+		m.vx = ClampFloat(nx, float64(b.X), float64(b.X+maxInt(b.W-1, 0)))
+		m.vy = ClampFloat(ny, float64(b.Y), float64(b.Y+maxInt(b.H-1, 0)))
+		px, py := math.Round(m.vx), math.Round(m.vy)
 		heldBtn := m.anyHeldButtonLocked()
 		flags := m.modFlags
 		m.mu.Unlock()
-		C.postMacMouseMove(C.double(cx), C.double(cy), C.double(ev.DX), C.double(ev.DY), C.int(heldBtn), C.uint64_t(flags))
+		C.postMacMouseMove(C.double(px), C.double(py), C.double(sdx), C.double(sdy), C.int(heldBtn), C.uint64_t(flags))
 
 	case InputMouseMoveAbs:
 		m.mu.Lock()
@@ -793,9 +830,25 @@ func (m *macInjector) Inject(ev InputEvent) error {
 
 	case InputMouseWheel:
 		m.mu.Lock()
+		scale := m.scrollScale
+		if scale <= 0 {
+			scale = 1.0
+		}
+		dir := 1.0
+		if m.invertScroll {
+			dir = -1.0
+		}
+		m.wheelXRem += float64(-int(ev.DX)) * scale * dir / 10.0
+		m.wheelYRem += float64(int(ev.DY)) * scale * dir / 10.0
+		ex := int(math.Trunc(m.wheelXRem))
+		ey := int(math.Trunc(m.wheelYRem))
+		m.wheelXRem -= float64(ex)
+		m.wheelYRem -= float64(ey)
 		flags := m.modFlags
 		m.mu.Unlock()
-		C.postMacScroll(C.int(-int(ev.DX)/10), C.int(int(ev.DY)/10), C.uint64_t(flags))
+		if ex != 0 || ey != 0 {
+			C.postMacScroll(C.int(ex), C.int(ey), C.uint64_t(flags))
+		}
 
 	case InputKey:
 		m.mu.Lock()
@@ -885,7 +938,7 @@ func (m *macInjector) ReleaseAll() error {
 		delete(m.pressedButtons, b)
 	}
 	m.modFlags = 0
-	// Preserve returnEdge across ReleaseAll so async leave/release races can never trap focus.
+	// Preserve leaveMask across ReleaseAll so async leave/release races can never trap focus.
 	m.mu.Unlock()
 	for _, b := range btns {
 		C.postMacMouseButton(C.double(x), C.double(y), C.int(b), 0, 1, 0)
@@ -904,7 +957,7 @@ func (m *macInjector) ReleaseAll() error {
 
 func (m *macInjector) Reset(context.Context) error {
 	m.mu.Lock()
-	m.returnEdge = EdgeNone
+	m.leaveMask = 0
 	m.mu.Unlock()
 	_ = m.ReleaseAll()
 	m.mu.Lock()
@@ -916,7 +969,7 @@ func (m *macInjector) Reset(context.Context) error {
 
 func (m *macInjector) Stop() error {
 	m.mu.Lock()
-	m.returnEdge = EdgeNone
+	m.leaveMask = 0
 	m.mu.Unlock()
 	return m.ReleaseAll()
 }

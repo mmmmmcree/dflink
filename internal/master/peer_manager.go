@@ -22,25 +22,32 @@ import (
 
 // PeerStatus describes the live status of a paired slave peer.
 type PeerStatus struct {
-	NodeID        string `json:"node_id"`
-	Name          string `json:"name"`
-	OS            string `json:"os,omitempty"`
-	Position      string `json:"position"`
-	SwapCmdCtrl   bool   `json:"swap_cmd_ctrl,omitempty"`
-	Fingerprint   string `json:"fingerprint"`
-	LastIP        string `json:"last_ip"`
-	ControlPort   int    `json:"control_port"`
-	Hostname      string `json:"hostname,omitempty"`
-	Enabled       bool   `json:"enabled"`
-	State         string `json:"state"` // connected | connecting | disconnected
-	ConnectedAddr string `json:"connected_addr,omitempty"`
-	RTTMs         int64  `json:"rtt_ms"`
-	ScreenWidth   int    `json:"screen_width,omitempty"`
-	ScreenHeight  int    `json:"screen_height,omitempty"`
-	InputReady    bool   `json:"input_ready"`
-	RecoveryTier  string `json:"recovery_tier,omitempty"`
-	LastError     string `json:"last_error,omitempty"`
-	LastSeen      string `json:"last_seen,omitempty"`
+	NodeID         string  `json:"node_id"`
+	Name           string  `json:"name"`
+	OS             string  `json:"os,omitempty"`
+	Position       string  `json:"position"`
+	PosX           int     `json:"pos_x"`
+	PosY           int     `json:"pos_y"`
+	SwapCmdCtrl    bool    `json:"swap_cmd_ctrl,omitempty"`
+	CoordScale     float64 `json:"coord_scale,omitempty"`
+	MouseScale     float64 `json:"mouse_scale,omitempty"`
+	EffectiveScale float64 `json:"effective_scale,omitempty"`
+	ScrollScale    float64 `json:"scroll_scale,omitempty"`
+	InvertScroll   bool    `json:"invert_scroll,omitempty"`
+	Fingerprint    string  `json:"fingerprint"`
+	LastIP         string  `json:"last_ip"`
+	ControlPort    int     `json:"control_port"`
+	Hostname       string  `json:"hostname,omitempty"`
+	Enabled        bool    `json:"enabled"`
+	State          string  `json:"state"` // connected | connecting | disconnected
+	ConnectedAddr  string  `json:"connected_addr,omitempty"`
+	RTTMs          int64   `json:"rtt_ms"`
+	ScreenWidth    int     `json:"screen_width,omitempty"`
+	ScreenHeight   int     `json:"screen_height,omitempty"`
+	InputReady     bool    `json:"input_ready"`
+	RecoveryTier   string  `json:"recovery_tier,omitempty"`
+	LastError      string  `json:"last_error,omitempty"`
+	LastSeen       string  `json:"last_seen,omitempty"`
 }
 
 // ReconnectOptions controls recovery ladder behavior.
@@ -62,6 +69,7 @@ type peerController struct {
 	osName        string
 	screenW       int
 	screenH       int
+	coordScale    float64
 	inputReady    bool
 	sess          *tunnel.Session
 	manualPause   atomic.Bool
@@ -195,34 +203,66 @@ func (pc *peerController) disconnect(reason error) {
 	pc.daemon.router.onPeerDisconnected(pc.nodeID)
 }
 
+func (pc *peerController) effectiveMouseScale(peer config.PeerRecord) float64 {
+	masterScale := pc.daemon.masterCoordScale()
+	if masterScale <= 0 {
+		masterScale = 1.0
+	}
+	pc.mu.Lock()
+	slaveScale := pc.coordScale
+	pc.mu.Unlock()
+	if slaveScale <= 0 {
+		slaveScale = 1.0
+	}
+	auto := kvm.NormalizeScale(slaveScale / masterScale)
+	mult := peer.MouseScale
+	if mult <= 0 {
+		mult = 1.0
+	}
+	return kvm.NormalizeScale(auto * mult)
+}
+
 func (pc *peerController) status() PeerStatus {
 	peer, _ := pc.daemon.getPeerCopy(pc.nodeID)
+	px, py := peer.Coord()
+	eff := pc.effectiveMouseScale(peer)
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	rttMs := int64(0)
 	if pc.sess != nil && !pc.sess.IsClosed() {
 		rttMs = pc.sess.LastRTT().Milliseconds()
 	}
+	cs := pc.coordScale
+	if cs <= 0 {
+		cs = 1.0
+	}
 	return PeerStatus{
-		NodeID:        peer.NodeID,
-		Name:          peer.Name,
-		OS:            pc.osName,
-		Position:      peer.Position,
-		SwapCmdCtrl:   peer.SwapCmdCtrl,
-		Fingerprint:   peer.Fingerprint,
-		LastIP:        peer.LastIP,
-		ControlPort:   peer.ControlPort,
-		Hostname:      peer.Hostname,
-		Enabled:       peer.Enabled,
-		State:         pc.state,
-		ConnectedAddr: pc.connectedAddr,
-		RTTMs:         rttMs,
-		ScreenWidth:   pc.screenW,
-		ScreenHeight:  pc.screenH,
-		InputReady:    pc.inputReady,
-		RecoveryTier:  pc.recoveryTier,
-		LastError:     pc.lastError,
-		LastSeen:      peer.LastSeen,
+		NodeID:         peer.NodeID,
+		Name:           peer.Name,
+		OS:             pc.osName,
+		Position:       config.FormatCoord(px, py),
+		PosX:           px,
+		PosY:           py,
+		SwapCmdCtrl:    peer.SwapCmdCtrl,
+		CoordScale:     cs,
+		MouseScale:     peer.MouseScale,
+		EffectiveScale: eff,
+		ScrollScale:    peer.ScrollScale,
+		InvertScroll:   peer.InvertScroll,
+		Fingerprint:    peer.Fingerprint,
+		LastIP:         peer.LastIP,
+		ControlPort:    peer.ControlPort,
+		Hostname:       peer.Hostname,
+		Enabled:        peer.Enabled,
+		State:          pc.state,
+		ConnectedAddr:  pc.connectedAddr,
+		RTTMs:          rttMs,
+		ScreenWidth:    pc.screenW,
+		ScreenHeight:   pc.screenH,
+		InputReady:     pc.inputReady,
+		RecoveryTier:   pc.recoveryTier,
+		LastError:      pc.lastError,
+		LastSeen:       peer.LastSeen,
 	}
 }
 
@@ -464,7 +504,11 @@ func (pc *peerController) attachHandshakedConn(
 			pc.screenW = msg.Width
 			pc.screenH = msg.Height
 			pc.osName = msg.OS
+			if msg.CoordScale > 0 {
+				pc.coordScale = msg.CoordScale
+			}
 			pc.mu.Unlock()
+			pc.daemon.router.syncActivePeerConfig()
 		},
 		OnStatus: func(st proto.StatusMsg) {
 			pc.mu.Lock()
@@ -502,6 +546,11 @@ func (pc *peerController) attachHandshakedConn(
 	pc.osName = ack.OS
 	pc.screenW = ack.ScreenWidth
 	pc.screenH = ack.ScreenHeight
+	if ack.CoordScale > 0 {
+		pc.coordScale = ack.CoordScale
+	} else {
+		pc.coordScale = 1.0
+	}
 	pc.inputReady = ack.InputReady
 	pc.lastError = ack.ErrorMessage
 	pc.mu.Unlock()
@@ -511,6 +560,7 @@ func (pc *peerController) attachHandshakedConn(
 	}
 	// Slave resets injector state on HELLO, so always snap focus back to local on session attach/replace.
 	pc.daemon.router.onPeerDisconnected(peer.NodeID)
+	pc.daemon.router.syncActivePeerConfig()
 
 	pc.daemon.updatePeerEndpoint(peer.NodeID, saveIP, port, ack.Hostname, !fromAutoLoop)
 	pc.daemon.logger.Printf("connected to peer %q (%s) via %s (os=%s screen=%dx%d input_ready=%v)",
@@ -530,6 +580,7 @@ func (pc *peerController) attachHandshakedConn(
 		pc.mu.Unlock()
 		if isCurrent {
 			pc.daemon.router.onPeerDisconnected(peer.NodeID)
+			pc.daemon.router.syncActivePeerConfig()
 			pc.daemon.logger.Printf("peer %q disconnected: %v", peer.Name, s.Err())
 			if !pc.manualPause.Load() {
 				pc.wake()

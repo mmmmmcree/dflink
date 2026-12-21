@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestMasterConfigRoundTripAndDefaults(t *testing.T) {
 	dir := t.TempDir()
@@ -88,5 +91,71 @@ func TestSlaveConfigRoundTrip(t *testing.T) {
 	m2, ok := loaded.FindTrustedMasterByID("1111222233334444")
 	if !ok || m2.Fingerprint != "deadbeef" {
 		t.Fatalf("FindTrustedMasterByID failed: %+v %v", m2, ok)
+	}
+}
+
+func TestParsePositionAndCoords(t *testing.T) {
+	cases := []struct {
+		in    string
+		x, y  int
+		canon string
+	}{
+		{"left", -1, 0, "(-1,0)"},
+		{"right", 1, 0, "(1,0)"},
+		{"up", 0, 1, "(0,1)"},
+		{"down", 0, -1, "(0,-1)"},
+		{"-1,0", -1, 0, "(-1,0)"},
+		{"(2, -3)", 2, -3, "(2,-3)"},
+		{"0:2", 0, 2, "(0,2)"},
+	}
+	for _, tc := range cases {
+		x, y, c, err := ParsePosition(tc.in)
+		if err != nil {
+			t.Errorf("ParsePosition(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if x != tc.x || y != tc.y || c != tc.canon {
+			t.Errorf("ParsePosition(%q) = (%d,%d,%q), want (%d,%d,%q)", tc.in, x, y, c, tc.x, tc.y, tc.canon)
+		}
+	}
+	for _, bad := range []string{"0,0", "(0,0)", "101,0", "abc", "1,2,3"} {
+		if _, _, _, err := ParsePosition(bad); err == nil {
+			t.Errorf("ParsePosition(%q) expected error, got nil", bad)
+		}
+	}
+}
+
+func TestMasterConfigLegacyPositionMigrationAndScaleRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{
+  "name": "legacy-master",
+  "peers": [
+    {
+      "node_id": "node1",
+      "name": "mac",
+      "fingerprint": "aabb",
+      "public_key": "pub",
+      "position": "left",
+      "mouse_scale": 1.25,
+      "scroll_scale": 1.5,
+      "invert_scroll": true,
+      "enabled": true
+    }
+  ]
+}`
+	if err := os.WriteFile(MasterConfigPath(dir), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadMasterConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Peers[0]
+	x, y := p.Coord()
+	if x != -1 || y != 0 || p.Position != "(-1,0)" {
+		t.Fatalf("legacy position not migrated properly: x=%d y=%d pos=%q", x, y, p.Position)
+	}
+	if p.MouseScale != 1.25 || p.ScrollScale != 1.5 || !p.InvertScroll {
+		t.Fatalf("scale fields not preserved: %+v", p)
 	}
 }

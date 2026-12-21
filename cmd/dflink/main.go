@@ -19,11 +19,15 @@ import (
 	"dflink/internal/master"
 	"dflink/internal/proto"
 	"dflink/internal/selfinstall"
+	"dflink/internal/selfupdate"
 	"dflink/internal/service"
 	"dflink/internal/slave"
+	"dflink/internal/version"
 )
 
 func main() {
+	selfupdate.CleanupOldBinary()
+
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)
@@ -37,6 +41,11 @@ func main() {
 	case "-h", "--help", "help":
 		printUsage()
 		return
+	case "-v", "--version", "version":
+		fmt.Printf("dflink %s\n", version.String())
+		return
+	case "update":
+		err = cmdUpdate(args)
 	case "id":
 		err = cmdID(args)
 	case "install":
@@ -82,6 +91,8 @@ func printUsage() {
 	fmt.Print(`dflink - Standalone cross-platform software KVM (zero external dependencies)
 
 Usage:
+  dflink version
+  dflink update [--check] [--version vX.Y.Z] [--repo owner/repo] [--force] [--no-restart] [--no-verify]
   dflink id [--config-dir DIR]
   dflink install [--dir PATH] [--system] [--update-shell] [--no-path]
   dflink uninstall [--dir PATH] [--system] [--no-path]
@@ -94,7 +105,7 @@ Usage:
   dflink slave service <install|uninstall|status> [--config-dir DIR]
 
 Master CLI commands (talk to running master daemon):
-  dflink pair <token> [--addr IP[:PORT]] [--position right|left|up|down] [--name NAME] [--swap-cmd-ctrl]
+  dflink pair <token> [--addr IP[:PORT]] [--position right|left|up|down|x,y] [--name NAME] [--swap-cmd-ctrl] [--mouse-scale N] [--scroll-scale N] [--invert-scroll]
   dflink status [--json]
   dflink discover [--timeout 2s]
   dflink reconnect [peer-name] [--scan] [--hard-reset]
@@ -102,7 +113,8 @@ Master CLI commands (talk to running master daemon):
   dflink disconnect [peer-name]
   dflink focus <peer-name|local>
   dflink reset <peer-name> [--hard]
-  dflink layout set <peer-name> <left|right|up|down> [--swap-cmd-ctrl=true|false]
+  dflink layout show                                        # show 2D coordinate grid (master is (0,0))
+  dflink layout set <peer-name> [left|right|up|down|x,y] [--swap-cmd-ctrl=true|false] [--mouse-scale N] [--scroll-scale N] [--invert-scroll=true|false]
   dflink peer <list|add|remove>
 `)
 }
@@ -119,6 +131,11 @@ func parseFlagsWithPositionals(fs *flag.FlagSet, args []string) ([]string, error
 			break
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
+			// Treat negative numbers/coordinates (e.g. -1,0 or -2) as positional arguments, not flags.
+			if len(a) >= 2 && a[1] >= '0' && a[1] <= '9' {
+				positionals = append(positionals, a)
+				continue
+			}
 			flagArgs = append(flagArgs, a)
 			name := strings.TrimLeft(a, "-")
 			if eq := strings.IndexByte(name, '='); eq >= 0 {
@@ -169,6 +186,72 @@ func printJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func cmdUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	checkOnly := fs.Bool("check", false, "only check whether a newer release is available")
+	targetVer := fs.String("version", "", "install a specific release version (e.g. v0.2.0)")
+	repo := fs.String("repo", version.DefaultRepo, "GitHub repository (owner/repo)")
+	force := fs.Bool("force", false, "reinstall even if current version matches latest")
+	noRestart := fs.Bool("no-restart", false, "do not restart installed master/slave services after updating")
+	noVerify := fs.Bool("no-verify", false, "skip SHA256SUMS.txt checksum verification")
+	cfgDirFlag := fs.String("config-dir", "", "config directory (used when restarting Windows services)")
+	pos, err := parseFlagsWithPositionals(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected argument: %s", pos[0])
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+	res, err := selfupdate.Update(ctx, selfupdate.Options{
+		CurrentVersion: version.Version,
+		TargetVersion:  *targetVer,
+		Repo:           *repo,
+		CheckOnly:      *checkOnly,
+		Force:          *force,
+		SkipChecksum:   *noVerify,
+	})
+	if err != nil {
+		return err
+	}
+
+	if res.AlreadyLatest {
+		fmt.Printf("Already up to date: %s (latest %s)\n", res.CurrentVersion, res.LatestVersion)
+		return nil
+	}
+	if *checkOnly {
+		fmt.Printf("Update available: %s -> %s (%s)\n", res.CurrentVersion, res.LatestVersion, res.AssetName)
+		if res.ReleaseURL != "" {
+			fmt.Printf("Release: %s\n", res.ReleaseURL)
+		}
+		return nil
+	}
+
+	checksumLabel := "skipped"
+	if res.ChecksumOK {
+		checksumLabel = "verified"
+	}
+	fmt.Printf("Updated %s -> %s (%s, sha256=%s)\n", res.CurrentVersion, res.LatestVersion, res.TargetPath, checksumLabel)
+
+	if res.Updated && !*noRestart {
+		dir, _ := config.DefaultConfigDir(*cfgDirFlag)
+		for _, role := range []string{"master", "slave"} {
+			restarted, rerr := service.RestartIfInstalled(role, dir)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to restart %s service: %v\n", role, rerr)
+			} else if restarted {
+				fmt.Printf("Restarted dflink %s service.\n", role)
+			}
+		}
+	}
+	if res.Note != "" {
+		fmt.Println(res.Note)
+	}
+	return nil
 }
 
 func cmdID(args []string) error {
@@ -553,15 +636,18 @@ func cmdPair(args []string) error {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
 	cfgDirFlag := fs.String("config-dir", "", "config directory")
 	addrFlag := fs.String("addr", "", "optional explicit slave IP[:port]")
-	posFlag := fs.String("position", "right", "screen position relative to master (left|right|up|down)")
+	posFlag := fs.String("position", "", "position relative to master (left|right|up|down or x,y; default auto next right)")
 	nameFlag := fs.String("name", "", "friendly alias for slave")
 	swapFlag := fs.Bool("swap-cmd-ctrl", false, "swap Ctrl and Cmd/Meta keys for this peer")
+	mouseScale := fs.Float64("mouse-scale", 0, "mouse speed multiplier on top of auto DPI scale (0 = auto)")
+	scrollScale := fs.Float64("scroll-scale", 0, "scroll wheel speed multiplier (0 = default 1.0)")
+	invertScroll := fs.Bool("invert-scroll", false, "invert scroll wheel direction for this peer")
 	pos, err := parseFlagsWithPositionals(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 || pos[0] == "" {
-		return fmt.Errorf("usage: dflink pair <token> [--addr IP] [--position right|left|up|down] [--name NAME] [--swap-cmd-ctrl]")
+		return fmt.Errorf("usage: dflink pair <token> [--addr IP] [--position right|left|up|down|x,y] [--name NAME] [--swap-cmd-ctrl] [--mouse-scale N] [--scroll-scale N] [--invert-scroll]")
 	}
 	token := pos[0]
 	dir, err := config.DefaultConfigDir(*cfgDirFlag)
@@ -579,12 +665,15 @@ func cmdPair(args []string) error {
 		"position":      *posFlag,
 		"name":          *nameFlag,
 		"swap_cmd_ctrl": *swapFlag,
+		"mouse_scale":   *mouseScale,
+		"scroll_scale":  *scrollScale,
+		"invert_scroll": *invertScroll,
 	}, &rec)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Paired with %q (%s) at %s:%d (position=%s, swap_cmd_ctrl=%v)\n",
-		rec.Name, rec.NodeID, rec.LastIP, rec.ControlPort, rec.Position, rec.SwapCmdCtrl)
+	fmt.Printf("Paired with %q (%s) at %s:%d (pos=%s, swap_cmd_ctrl=%v, mouse_scale=%.2f)\n",
+		rec.Name, rec.NodeID, rec.LastIP, rec.ControlPort, rec.Position, rec.SwapCmdCtrl, rec.MouseScale)
 	return nil
 }
 
@@ -619,9 +708,9 @@ func cmdStatus(args []string) error {
 		return nil
 	}
 	for _, p := range st.Peers {
-		fmt.Printf("  - %-14s os=%-7s pos=%-5s state=%-12s addr=%-21s screen=%dx%d rtt=%dms input=%v tier=%s\n",
+		fmt.Printf("  - %-14s os=%-7s pos=%-7s state=%-12s addr=%-21s screen=%dx%d scale=%.2fx rtt=%dms input=%v tier=%s\n",
 			p.Name, p.OS, p.Position, p.State, fmt.Sprintf("%s:%d", p.LastIP, p.ControlPort),
-			p.ScreenWidth, p.ScreenHeight, p.RTTMs, p.InputReady, p.RecoveryTier)
+			p.ScreenWidth, p.ScreenHeight, p.EffectiveScale, p.RTTMs, p.InputReady, p.RecoveryTier)
 		if p.LastError != "" && p.State != "connected" {
 			fmt.Printf("      last_error: %s\n", p.LastError)
 		}
@@ -827,33 +916,120 @@ func cmdReset(args []string) error {
 }
 
 func cmdLayout(args []string) error {
-	if len(args) < 1 || args[0] != "set" {
-		return fmt.Errorf("usage: dflink layout set <peer-name> <left|right|up|down> [--swap-cmd-ctrl=true|false] [--config-dir DIR]")
+	if len(args) == 0 || args[0] == "show" {
+		fs := flag.NewFlagSet("layout show", flag.ContinueOnError)
+		cfgDirFlag := fs.String("config-dir", "", "config directory")
+		subArgs := args
+		if len(args) > 0 && args[0] == "show" {
+			subArgs = args[1:]
+		}
+		if _, err := parseFlagsWithPositionals(fs, subArgs); err != nil {
+			return err
+		}
+		dir, err := config.DefaultConfigDir(*cfgDirFlag)
+		if err != nil {
+			return err
+		}
+		nodes := []layoutNode{{label: "[Master (0,0)]", x: 0, y: 0}}
+		if cli, err := ipc.NewClient(dir, "master"); err == nil {
+			var st master.StatusSnapshot
+			if gerr := cli.Get(context.Background(), "/v1/status", &st); gerr == nil {
+				for _, p := range st.Peers {
+					stateMark := "○"
+					if p.State == "connected" {
+						stateMark = "●"
+					}
+					nodes = append(nodes, layoutNode{
+						label: fmt.Sprintf("%s %s %s %.2fx", stateMark, p.Name, p.Position, p.EffectiveScale),
+						x:     p.PosX,
+						y:     p.PosY,
+					})
+				}
+				printLayoutGrid(nodes)
+				return nil
+			}
+		}
+		cfg, err := config.LoadMasterConfig(dir)
+		if err != nil {
+			return err
+		}
+		for _, p := range cfg.Peers {
+			px, py := p.Coord()
+			nodes = append(nodes, layoutNode{
+				label: fmt.Sprintf("%s %s", p.Name, config.FormatCoord(px, py)),
+				x:     px,
+				y:     py,
+			})
+		}
+		printLayoutGrid(nodes)
+		return nil
+	}
+	if args[0] != "set" {
+		return fmt.Errorf("usage: dflink layout <show|set> ...")
 	}
 	fs := flag.NewFlagSet("layout set", flag.ContinueOnError)
 	cfgDirFlag := fs.String("config-dir", "", "config directory")
-	var swapSet bool
-	var swapVal bool
-	fs.Func("swap-cmd-ctrl", "swap Ctrl and Cmd/Meta keys (true|false)", func(s string) error {
-		swapSet = true
+	var swapSet, swapVal bool
+	var invertSet, invertVal bool
+	var mouseScaleSet bool
+	var mouseScaleVal float64
+	var scrollScaleSet bool
+	var scrollScaleVal float64
+
+	parseBool := func(s string) (bool, error) {
 		switch strings.ToLower(strings.TrimSpace(s)) {
 		case "true", "1", "yes":
-			swapVal = true
+			return true, nil
 		case "false", "0", "no":
-			swapVal = false
+			return false, nil
 		default:
-			return fmt.Errorf("invalid bool %q", s)
+			return false, fmt.Errorf("invalid bool %q", s)
 		}
+	}
+	fs.Func("swap-cmd-ctrl", "swap Ctrl and Cmd/Meta keys (true|false)", func(s string) error {
+		v, err := parseBool(s)
+		if err != nil {
+			return err
+		}
+		swapSet, swapVal = true, v
+		return nil
+	})
+	fs.Func("invert-scroll", "invert scroll wheel direction (true|false)", func(s string) error {
+		v, err := parseBool(s)
+		if err != nil {
+			return err
+		}
+		invertSet, invertVal = true, v
+		return nil
+	})
+	fs.Func("mouse-scale", "mouse speed multiplier (0 = auto DPI scale, or 0.1..10.0)", func(s string) error {
+		var v float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(s), "%f", &v); err != nil {
+			return fmt.Errorf("invalid mouse-scale %q", s)
+		}
+		mouseScaleSet, mouseScaleVal = true, v
+		return nil
+	})
+	fs.Func("scroll-scale", "scroll wheel speed multiplier (0 = default 1.0, or 0.1..10.0)", func(s string) error {
+		var v float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(s), "%f", &v); err != nil {
+			return fmt.Errorf("invalid scroll-scale %q", s)
+		}
+		scrollScaleSet, scrollScaleVal = true, v
 		return nil
 	})
 	pos, err := parseFlagsWithPositionals(fs, args[1:])
 	if err != nil {
 		return err
 	}
-	if len(pos) != 2 {
-		return fmt.Errorf("usage: dflink layout set <peer-name> <left|right|up|down> [--swap-cmd-ctrl=true|false] [--config-dir DIR]")
+	if len(pos) < 1 || len(pos) > 2 {
+		return fmt.Errorf("usage: dflink layout set <peer-name> [left|right|up|down|x,y] [--swap-cmd-ctrl=true|false] [--mouse-scale N] [--scroll-scale N] [--invert-scroll=true|false]")
 	}
-	peerName, position := pos[0], pos[1]
+	peerName := pos[0]
+	position := ""
+	if len(pos) == 2 {
+		position = pos[1]
+	}
 	dir, err := config.DefaultConfigDir(*cfgDirFlag)
 	if err != nil {
 		return err
@@ -863,18 +1039,69 @@ func cmdLayout(args []string) error {
 		return err
 	}
 	body := map[string]any{
-		"peer":     peerName,
-		"position": position,
+		"peer": peerName,
+	}
+	if position != "" {
+		body["position"] = position
 	}
 	if swapSet {
 		body["swap_cmd_ctrl"] = swapVal
+	}
+	if mouseScaleSet {
+		body["mouse_scale"] = mouseScaleVal
+	}
+	if scrollScaleSet {
+		body["scroll_scale"] = scrollScaleVal
+	}
+	if invertSet {
+		body["invert_scroll"] = invertVal
 	}
 	var out map[string]bool
 	if err := cli.Post(context.Background(), "/v1/layout", body, &out); err != nil {
 		return err
 	}
-	fmt.Printf("Updated layout: %s is now %s of master\n", peerName, position)
+	fmt.Printf("Updated layout for %s.\n", peerName)
 	return nil
+}
+
+type layoutNode struct {
+	label string
+	x, y  int
+}
+
+func printLayoutGrid(nodes []layoutNode) {
+	minX, maxX, minY, maxY := 0, 0, 0, 0
+	cell := make(map[[2]int]string, len(nodes))
+	colW := 18
+	for _, n := range nodes {
+		if n.x < minX {
+			minX = n.x
+		}
+		if n.x > maxX {
+			maxX = n.x
+		}
+		if n.y < minY {
+			minY = n.y
+		}
+		if n.y > maxY {
+			maxY = n.y
+		}
+		cell[[2]int{n.x, n.y}] = n.label
+		if len(n.label)+2 > colW {
+			colW = len(n.label) + 2
+		}
+	}
+	fmt.Println("Coordinate layout (Master is (0,0), right=+X, left=-X, up=+Y, down=-Y):")
+	for y := maxY; y >= minY; y-- {
+		for x := minX; x <= maxX; x++ {
+			lbl := cell[[2]int{x, y}]
+			if lbl == "" {
+				lbl = "."
+			}
+			fmt.Printf("%-*s", colW, lbl)
+		}
+		fmt.Println()
+	}
 }
 
 func cmdPeer(args []string) error {
@@ -897,8 +1124,8 @@ func cmdPeer(args []string) error {
 			return err
 		}
 		for _, p := range cfg.Peers {
-			fmt.Printf("%-14s id=%s pos=%-5s swap=%v last=%s:%d host=%s enabled=%v\n",
-				p.Name, p.NodeID, p.Position, p.SwapCmdCtrl, p.LastIP, p.ControlPort, p.Hostname, p.Enabled)
+			fmt.Printf("%-14s id=%s pos=%-7s swap=%v mscale=%.2f sscale=%.2f inv=%v last=%s:%d host=%s enabled=%v\n",
+				p.Name, p.NodeID, p.Position, p.SwapCmdCtrl, p.MouseScale, p.ScrollScale, p.InvertScroll, p.LastIP, p.ControlPort, p.Hostname, p.Enabled)
 		}
 		return nil
 
@@ -909,7 +1136,7 @@ func cmdPeer(args []string) error {
 		fp := fs.String("fp", "", "slave TLS SHA-256 fingerprint")
 		pub := fs.String("pubkey", "", "slave Ed25519 public key (base64)")
 		name := fs.String("name", "", "friendly peer name")
-		pos := fs.String("position", "right", "screen position (left|right|up|down)")
+		pos := fs.String("position", "right", "screen position (left|right|up|down or x,y)")
 		lastIP := fs.String("ip", "", "last known IP")
 		hostname := fs.String("hostname", "", "hostname for L2 resolution recovery")
 		port := fs.Int("port", config.DefaultControlPort, "control port")
@@ -924,18 +1151,22 @@ func cmdPeer(args []string) error {
 		if err != nil {
 			return err
 		}
+		x, y, _, err := config.ParsePosition(*pos)
+		if err != nil {
+			return err
+		}
 		rec := config.PeerRecord{
 			NodeID:      *nodeID,
 			Name:        *name,
 			Fingerprint: strings.ToLower(*fp),
 			PublicKey:   *pub,
-			Position:    strings.ToLower(*pos),
 			SwapCmdCtrl: *swap,
 			LastIP:      *lastIP,
 			Hostname:    *hostname,
 			ControlPort: *port,
 			Enabled:     true,
 		}
+		rec.SetCoord(x, y)
 		if cli, err := ipc.NewClient(dir, "master"); err == nil {
 			var out map[string]bool
 			if err := cli.Post(context.Background(), "/v1/peer/add", rec, &out); err == nil {

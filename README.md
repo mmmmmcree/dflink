@@ -146,7 +146,7 @@ dflink pair XXXX-XXXX --position right
 ## 日常命令行管理（仅需在主机操作）
 
 ```bash
-dflink status                               # 查看所有从属机状态、分辨率、RTT、当前焦点
+dflink status                               # 查看所有从属机状态、坐标、缩放倍率、RTT、当前焦点
 dflink reconnect                            # 自动按 L0 -> L1 -> L2 恢复所有断联机器
 dflink reconnect macbook --scan             # 启用 /24 网段并发扫描兜底
 dflink connect 192.168.1.88                 # Fallback：已知 IP 直接恢复连接
@@ -155,10 +155,19 @@ dflink focus macbook                        # 手动把键鼠焦点切到从属�
 dflink focus local                          # 手动把键鼠焦点切回本机
 dflink reset macbook --hard                 # 远程重置从属机输入注入器
 dflink discover                             # 广播探测在线的已配对从属机
-dflink layout set macbook left              # 修改屏幕相对位置
+dflink layout show                          # 查看二维坐标网格（Master 为 (0,0)）
+dflink layout set macbook -1,0              # 设置坐标：左=(-1,0)，右=(1,0)，上=(0,1)，下=(0,-1)，支持任意多机串联
+dflink layout set macbook 2,0               # 支持 SlaveA(1,0) <-> SlaveB(2,0) 直接跨屏（经 Master 路由）
+dflink layout set macbook --mouse-scale 1.2 # 在自动 DPI 换算基础上微调灵敏度（0=自动）
+dflink layout set macbook --scroll-scale 1.5 --invert-scroll=true
 dflink layout set macbook right --swap-cmd-ctrl=true
 dflink disconnect macbook                   # 暂停自动重连并断开
+dflink version                              # 查看当前版本
+dflink update --check                       # 检查 GitHub Releases 是否有新版本
+dflink update                               # 下载、校验 SHA256SUMS.txt、原子替换并自动重启已安装服务
 ```
+
+> 鼠标灵敏度说明：Windows / Linux / macOS 会自动交换 `coord_scale`（DPI / 逻辑点缩放比）并按 `slaveScale / masterScale` 自动换算；Windows 从属端采用虚拟桌面绝对坐标注入，避免系统双重鼠标加速曲线；可使用 `--mouse-scale` 在此基础上实时微调。
 
 ---
 

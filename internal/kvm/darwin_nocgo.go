@@ -18,6 +18,7 @@ func (d *darwinStubCapturer) Start(context.Context, func(CaptureEvent)) error {
 }
 func (d *darwinStubCapturer) SetRemoteCapture(bool, Edge, float64) error { return errDarwinNeedsCgo }
 func (d *darwinStubCapturer) ScreenBounds() Rect                         { return Rect{W: 1920, H: 1080} }
+func (d *darwinStubCapturer) CoordScale() float64                        { return 1.0 }
 func (d *darwinStubCapturer) Stop() error                                { return nil }
 
 type darwinStubInjector struct{ bounds Rect }
@@ -35,9 +36,11 @@ func NewInjector(cfgW, cfgH int) Injector {
 func (d *darwinStubInjector) Start(context.Context, func(Edge, float64)) error {
 	return errDarwinNeedsCgo
 }
-func (d *darwinStubInjector) Enter(Edge, float64, Edge, bool) error { return errDarwinNeedsCgo }
-func (d *darwinStubInjector) Inject(InputEvent) error               { return errDarwinNeedsCgo }
-func (d *darwinStubInjector) ReleaseAll() error                     { return nil }
-func (d *darwinStubInjector) ScreenBounds() Rect                    { return d.bounds }
-func (d *darwinStubInjector) Reset(context.Context) error           { return errDarwinNeedsCgo }
-func (d *darwinStubInjector) Stop() error                           { return nil }
+func (d *darwinStubInjector) Enter(EnterParams) error                 { return errDarwinNeedsCgo }
+func (d *darwinStubInjector) UpdateConfig(InjectorConfig) error         { return errDarwinNeedsCgo }
+func (d *darwinStubInjector) Inject(InputEvent) error                   { return errDarwinNeedsCgo }
+func (d *darwinStubInjector) ReleaseAll() error                         { return nil }
+func (d *darwinStubInjector) ScreenBounds() Rect                        { return d.bounds }
+func (d *darwinStubInjector) CoordScale() float64                       { return 1.0 }
+func (d *darwinStubInjector) Reset(context.Context) error               { return errDarwinNeedsCgo }
+func (d *darwinStubInjector) Stop() error                               { return nil }

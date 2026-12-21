@@ -52,6 +52,137 @@ func OppositeEdge(e Edge) Edge {
 	}
 }
 
+// EdgeOffset returns the 2D grid step (dx, dy) when leaving across edge e.
+// Right = (+1,0), Left = (-1,0), Up = (0,+1), Down = (0,-1).
+func EdgeOffset(e Edge) (dx, dy int) {
+	switch e {
+	case EdgeLeft:
+		return -1, 0
+	case EdgeRight:
+		return 1, 0
+	case EdgeUp:
+		return 0, 1
+	case EdgeDown:
+		return 0, -1
+	default:
+		return 0, 0
+	}
+}
+
+// EdgeTowardOrigin returns the primary edge direction pointing from (x, y) back toward Master (0, 0).
+func EdgeTowardOrigin(x, y int) Edge {
+	ax, ay := x, y
+	if ax < 0 {
+		ax = -ax
+	}
+	if ay < 0 {
+		ay = -ay
+	}
+	if ax >= ay {
+		if x > 0 {
+			return EdgeLeft
+		}
+		return EdgeRight
+	}
+	if y > 0 {
+		return EdgeDown
+	}
+	return EdgeUp
+}
+
+const (
+	edgeBitLeft uint8 = 1 << iota
+	edgeBitRight
+	edgeBitUp
+	edgeBitDown
+)
+
+// EdgeBit returns the bitmask flag for edge e.
+func EdgeBit(e Edge) uint8 {
+	switch e {
+	case EdgeLeft:
+		return edgeBitLeft
+	case EdgeRight:
+		return edgeBitRight
+	case EdgeUp:
+		return edgeBitUp
+	case EdgeDown:
+		return edgeBitDown
+	default:
+		return 0
+	}
+}
+
+// EdgesToMask converts a slice of edges into a compact bitmask.
+func EdgesToMask(edges []Edge) uint8 {
+	var mask uint8
+	for _, e := range edges {
+		mask |= EdgeBit(e)
+	}
+	return mask
+}
+
+// HasLeaveEdge reports whether edge e is enabled in mask.
+func HasLeaveEdge(mask uint8, e Edge) bool {
+	b := EdgeBit(e)
+	return b != 0 && (mask&b) != 0
+}
+
+// CheckLeaveEdge returns the first enabled edge crossed by (nx, ny) outside b, or EdgeNone.
+func CheckLeaveEdge(mask uint8, b Rect, nx, ny float64) Edge {
+	if HasLeaveEdge(mask, EdgeLeft) && nx < float64(b.X) {
+		return EdgeLeft
+	}
+	if HasLeaveEdge(mask, EdgeRight) && nx >= float64(b.X+b.W) {
+		return EdgeRight
+	}
+	if HasLeaveEdge(mask, EdgeUp) && ny < float64(b.Y) {
+		return EdgeUp
+	}
+	if HasLeaveEdge(mask, EdgeDown) && ny >= float64(b.Y+b.H) {
+		return EdgeDown
+	}
+	return EdgeNone
+}
+
+// BestOutwardEdge returns the enabled edge in mask with the largest positive outward delta.
+func BestOutwardEdge(mask uint8, dx, dy float64) (Edge, float64) {
+	best := EdgeNone
+	bestMag := 0.0
+	if HasLeaveEdge(mask, EdgeLeft) && -dx > bestMag {
+		best, bestMag = EdgeLeft, -dx
+	}
+	if HasLeaveEdge(mask, EdgeRight) && dx > bestMag {
+		best, bestMag = EdgeRight, dx
+	}
+	if HasLeaveEdge(mask, EdgeUp) && -dy > bestMag {
+		best, bestMag = EdgeUp, -dy
+	}
+	if HasLeaveEdge(mask, EdgeDown) && dy > bestMag {
+		best, bestMag = EdgeDown, dy
+	}
+	return best, bestMag
+}
+
+// NormalizeScale returns 1.0 for zero/invalid values, otherwise clamps to [0.1, 10.0].
+func NormalizeScale(s float64) float64 {
+	if s <= 0 || math.IsNaN(s) || math.IsInf(s, 0) {
+		return 1.0
+	}
+	return ClampFloat(s, 0.1, 10.0)
+}
+
+// ClampFloat clamps v into [lo, hi].
+func ClampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 // Rect represents screen coordinates in virtual desktop pixels.
 type Rect struct {
 	X int
@@ -305,21 +436,44 @@ type CaptureEvent struct {
 	NormPos float64
 }
 
+// EnterParams configures a slave injector when focus enters its screen.
+type EnterParams struct {
+	EntryEdge    Edge
+	NormPos      float64
+	LeaveEdges   []Edge
+	SwapCmdCtrl  bool
+	MouseScale   float64
+	ScrollScale  float64
+	InvertScroll bool
+}
+
+// InjectorConfig dynamically updates slave leave edges and sensitivity settings.
+type InjectorConfig struct {
+	LeaveEdges   []Edge
+	SwapCmdCtrl  bool
+	MouseScale   float64
+	ScrollScale  float64
+	InvertScroll bool
+}
+
 // Capturer captures physical keyboard/mouse input on Master.
 type Capturer interface {
 	Start(ctx context.Context, onEvent func(CaptureEvent)) error
 	SetRemoteCapture(active bool, warpEdge Edge, normPos float64) error
 	ScreenBounds() Rect
+	CoordScale() float64
 	Stop() error
 }
 
 // Injector synthesizes keyboard/mouse input on Slave.
 type Injector interface {
 	Start(ctx context.Context, onLeave func(edge Edge, normPos float64)) error
-	Enter(entryEdge Edge, normPos float64, returnEdge Edge, swapCmdCtrl bool) error
+	Enter(p EnterParams) error
+	UpdateConfig(cfg InjectorConfig) error
 	Inject(ev InputEvent) error
 	ReleaseAll() error
 	ScreenBounds() Rect
+	CoordScale() float64
 	Reset(ctx context.Context) error
 	Stop() error
 }

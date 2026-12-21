@@ -129,3 +129,43 @@ func Status(role string) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+// IsInstalled reports whether the LaunchAgent plist for role exists.
+func IsInstalled(role string) bool {
+	r, err := validateRole(role)
+	if err != nil {
+		return false
+	}
+	pp, err := plistPath(r)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(pp)
+	return err == nil
+}
+
+// RestartIfInstalled restarts the LaunchAgent for role if installed.
+func RestartIfInstalled(role string, _ string) (bool, error) {
+	r, err := validateRole(role)
+	if err != nil {
+		return false, err
+	}
+	pp, err := plistPath(r)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(pp); err != nil {
+		return false, nil
+	}
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	target := fmt.Sprintf("%s/%s", domain, label(r))
+	if err := exec.Command("launchctl", "kickstart", "-k", target).Run(); err == nil {
+		return true, nil
+	}
+	_ = exec.Command("launchctl", "bootout", domain, pp).Run()
+	time.Sleep(200 * time.Millisecond)
+	if out, err := exec.Command("launchctl", "bootstrap", domain, pp).CombinedOutput(); err != nil {
+		return false, fmt.Errorf("launchctl bootstrap failed: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+	return true, nil
+}

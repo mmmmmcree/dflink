@@ -39,6 +39,7 @@ func main() {
 	installDir := flag.String("install-dir", "", "optional custom install directory for -install")
 	installSystem := flag.Bool("system", false, "install system-wide when -install is set")
 	updateShell := flag.Bool("update-shell", false, "unix: update shell profile PATH when -install is set")
+	versionFlag := flag.String("version", "", "version string to embed via -ldflags (defaults to env DFLINK_VERSION, git tag, or dev)")
 	flag.Parse()
 
 	_, selfFile, _, ok := runtime.Caller(0)
@@ -55,6 +56,18 @@ func main() {
 	if err := os.MkdirAll(resolvedOut, 0o755); err != nil {
 		fatalf("mkdir %s: %v", resolvedOut, err)
 	}
+
+	ver := resolveVersion(repoRoot, *versionFlag)
+	commit := resolveGitCommit(repoRoot)
+	ldflags := fmt.Sprintf("-s -w -X dflink/internal/version.Version=%s", ver)
+	if commit != "" {
+		ldflags += fmt.Sprintf(" -X dflink/internal/version.Commit=%s", commit)
+	}
+	fmt.Printf("Version: %s", ver)
+	if commit != "" {
+		fmt.Printf(" (commit %s)", commit)
+	}
+	fmt.Println()
 
 	spec := *targetFlag
 	if *doInstall && (strings.TrimSpace(spec) == "" || strings.EqualFold(strings.TrimSpace(spec), "all")) {
@@ -82,7 +95,7 @@ func main() {
 		}
 		outPath := filepath.Join(resolvedOut, t.output)
 		fmt.Printf("Building %s/%s (CGO_ENABLED=%s) -> %s\n", t.goos, t.goarch, cgo, outPath)
-		cmd := exec.Command(goBin, "build", "-trimpath", "-ldflags=-s -w", "-o", outPath, "./cmd/dflink")
+		cmd := exec.Command(goBin, "build", "-trimpath", "-ldflags="+ldflags, "-o", outPath, "./cmd/dflink")
 		cmd.Dir = repoRoot
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -178,6 +191,32 @@ func findGoBinary() string {
 		}
 	}
 	fatalf("go binary not found in PATH")
+	return ""
+}
+
+func resolveVersion(repoRoot, explicit string) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("DFLINK_VERSION")); v != "" {
+		return v
+	}
+	cmd := exec.Command("git", "describe", "--tags", "--exact-match")
+	cmd.Dir = repoRoot
+	if out, err := cmd.Output(); err == nil {
+		if v := strings.TrimSpace(string(out)); v != "" {
+			return v
+		}
+	}
+	return "dev"
+}
+
+func resolveGitCommit(repoRoot string) string {
+	cmd := exec.Command("git", "rev-parse", "--short", "HEAD")
+	cmd.Dir = repoRoot
+	if out, err := cmd.Output(); err == nil {
+		return strings.TrimSpace(string(out))
+	}
 	return ""
 }
 

@@ -54,3 +54,24 @@ func TestParseFlagsWithPositionals(t *testing.T) {
 		})
 	}
 }
+
+func TestParseFlagsWithNegativeCoords(t *testing.T) {
+	fs := flag.NewFlagSet("layout", flag.ContinueOnError)
+	posFlag := fs.String("position", "", "")
+	pos, err := parseFlagsWithPositionals(fs, []string{"macbook", "-1,0", "--position", "-2,1"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pos) != 2 || pos[0] != "macbook" || pos[1] != "-1,0" {
+		t.Fatalf("unexpected positionals: %v", pos)
+	}
+	if *posFlag != "-2,1" {
+		t.Fatalf("expected --position=-2,1, got %q", *posFlag)
+	}
+
+	fs2 := flag.NewFlagSet("layout2", flag.ContinueOnError)
+	pos2, err := parseFlagsWithPositionals(fs2, []string{"macbook", "(-1,0)"})
+	if err != nil || len(pos2) != 2 || pos2[1] != "(-1,0)" {
+		t.Fatalf("unexpected paren coord parse: pos=%v err=%v", pos2, err)
+	}
+}

@@ -74,6 +74,10 @@ func (c *winCapturer) ScreenBounds() Rect {
 	return GetVirtualScreenRect()
 }
 
+func (c *winCapturer) CoordScale() float64 {
+	return GetCoordScale()
+}
+
 func (c *winCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) error {
 	c.mu.Lock()
 	c.onEvent = onEvent

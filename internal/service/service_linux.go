@@ -98,3 +98,32 @@ func Status(role string) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+// IsInstalled reports whether the systemd --user unit for role exists.
+func IsInstalled(role string) bool {
+	r, err := validateRole(role)
+	if err != nil {
+		return false
+	}
+	up, err := unitPath(r)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(up)
+	return err == nil
+}
+
+// RestartIfInstalled restarts the systemd --user unit for role if installed.
+func RestartIfInstalled(role string, _ string) (bool, error) {
+	r, err := validateRole(role)
+	if err != nil {
+		return false, err
+	}
+	if !IsInstalled(r) {
+		return false, nil
+	}
+	if out, err := exec.Command("systemctl", "--user", "restart", unitName(r)).CombinedOutput(); err != nil {
+		return false, fmt.Errorf("systemctl restart %s failed: %w\n%s", unitName(r), err, strings.TrimSpace(string(out)))
+	}
+	return true, nil
+}

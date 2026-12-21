@@ -45,7 +45,29 @@ type StatusSnapshot struct {
 	ActiveFocus  string       `json:"active_focus"` // "local" or peer name
 	CaptureReady bool         `json:"capture_ready"`
 	CaptureError string       `json:"capture_error,omitempty"`
+	CoordScale   float64      `json:"coord_scale,omitempty"`
 	Peers        []PeerStatus `json:"peers"`
+}
+
+// PairOptions configures pairing a new slave with the master.
+type PairOptions struct {
+	Token        string
+	Addr         string
+	Position     string
+	Name         string
+	SwapCmdCtrl  bool
+	MouseScale   float64
+	ScrollScale  float64
+	InvertScroll bool
+}
+
+// LayoutUpdate updates a peer's 2D coordinate and/or input scaling options.
+type LayoutUpdate struct {
+	Position     string   `json:"position,omitempty"`
+	SwapCmdCtrl  *bool    `json:"swap_cmd_ctrl,omitempty"`
+	MouseScale   *float64 `json:"mouse_scale,omitempty"`
+	ScrollScale  *float64 `json:"scroll_scale,omitempty"`
+	InvertScroll *bool    `json:"invert_scroll,omitempty"`
 }
 
 // Daemon is the standalone Master KVM controller daemon.
@@ -228,6 +250,7 @@ func (d *Daemon) Status() StatusSnapshot {
 		ActiveFocus:  focusLabel,
 		CaptureReady: capReady,
 		CaptureError: capErr,
+		CoordScale:   d.masterCoordScale(),
 		Peers:        pStatuses,
 	}
 }
@@ -410,26 +433,45 @@ func (d *Daemon) Reset(ctx context.Context, peerKey string, hard bool) (proto.Cm
 	return pc.reset(ctx, hard)
 }
 
-func validPosition(pos string) bool {
-	switch strings.ToLower(strings.TrimSpace(pos)) {
-	case "left", "right", "up", "down":
-		return true
-	default:
-		return false
-	}
-}
-
 // Pair discovers a slave (or dials explicit addr), performs the KDF-stretched EKM-bound
 // HMAC pairing handshake, saves the PeerRecord, connects once, then starts auto-reconnect.
 func (d *Daemon) Pair(dialCtx context.Context, token, addr, position, nameOverride string, swapCmdCtrl bool) (*config.PeerRecord, error) {
+	return d.PairWithOptions(dialCtx, PairOptions{
+		Token:       token,
+		Addr:        addr,
+		Position:    position,
+		Name:        nameOverride,
+		SwapCmdCtrl: swapCmdCtrl,
+	})
+}
+
+// PairWithOptions pairs a slave with full coordinate and sensitivity options.
+func (d *Daemon) PairWithOptions(dialCtx context.Context, opts PairOptions) (*config.PeerRecord, error) {
+	token := opts.Token
+	addr := opts.Addr
+	position := opts.Position
+	nameOverride := opts.Name
+	swapCmdCtrl := opts.SwapCmdCtrl
+
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("pairing token is required")
 	}
-	if position == "" {
-		position = "right"
+	if opts.MouseScale < 0 || opts.MouseScale > 10 {
+		return nil, fmt.Errorf("invalid mouse_scale %v (expected 0 for auto, or 0.1..10.0)", opts.MouseScale)
 	}
-	if !validPosition(position) {
-		return nil, fmt.Errorf("invalid position %q (expected left|right|up|down)", position)
+	if opts.ScrollScale < 0 || opts.ScrollScale > 10 {
+		return nil, fmt.Errorf("invalid scroll_scale %v (expected 0 for default, or 0.1..10.0)", opts.ScrollScale)
+	}
+
+	var explicitCoord bool
+	var posX, posY int
+	if strings.TrimSpace(position) != "" {
+		x, y, _, err := config.ParsePosition(position)
+		if err != nil {
+			return nil, err
+		}
+		posX, posY = x, y
+		explicitCoord = true
 	}
 
 	var candidates []string
@@ -564,20 +606,42 @@ func (d *Daemon) Pair(dialCtx context.Context, token, addr, position, nameOverri
 	}
 
 	rec := config.PeerRecord{
-		NodeID:      slaveNodeID,
-		Name:        name,
-		Hostname:    hostname,
-		Fingerprint: slaveFP,
-		PublicKey:   slavePub,
-		Position:    strings.ToLower(position),
-		SwapCmdCtrl: swapCmdCtrl,
-		LastIP:      host,
-		ControlPort: port,
-		Enabled:     true,
-		LastSeen:    time.Now().Format(time.RFC3339),
+		NodeID:       slaveNodeID,
+		Name:         name,
+		Hostname:     hostname,
+		Fingerprint:  slaveFP,
+		PublicKey:    slavePub,
+		SwapCmdCtrl:  swapCmdCtrl,
+		MouseScale:   opts.MouseScale,
+		ScrollScale:  opts.ScrollScale,
+		InvertScroll: opts.InvertScroll,
+		LastIP:       host,
+		ControlPort:  port,
+		Enabled:      true,
+		LastSeen:     time.Now().Format(time.RFC3339),
 	}
 
 	d.mu.Lock()
+	existingIdx, hasExisting := d.cfg.FindPeerByFingerprint(slaveFP)
+	if !explicitCoord {
+		if hasExisting {
+			posX, posY = d.cfg.Peers[existingIdx].Coord()
+		} else {
+			posX, posY = d.nextFreeCoordLocked()
+		}
+	} else {
+		for i, p := range d.cfg.Peers {
+			if hasExisting && i == existingIdx {
+				continue
+			}
+			px, py := p.Coord()
+			if px == posX && py == posY {
+				d.mu.Unlock()
+				return nil, fmt.Errorf("coordinate %s is already occupied by peer %q", config.FormatCoord(posX, posY), p.Name)
+			}
+		}
+	}
+	rec.SetCoord(posX, posY)
 	d.cfg.UpsertPeer(rec)
 	if idx, ok := d.cfg.FindPeerByFingerprint(slaveFP); ok {
 		rec = d.cfg.Peers[idx] // reflect any duplicate-name disambiguation
@@ -598,23 +662,79 @@ func (d *Daemon) Pair(dialCtx context.Context, token, addr, position, nameOverri
 	return &rec, nil
 }
 
-// SetLayout updates a peer's screen position and optional Cmd/Ctrl swap flag.
-func (d *Daemon) SetLayout(peerKey, position string, swapCmdCtrl *bool) error {
-	if !validPosition(position) {
-		return fmt.Errorf("invalid position %q (expected left|right|up|down)", position)
+func (d *Daemon) nextFreeCoordLocked() (int, int) {
+	occupied := make(map[[2]int]bool, len(d.cfg.Peers))
+	for _, p := range d.cfg.Peers {
+		x, y := p.Coord()
+		occupied[[2]int{x, y}] = true
 	}
-	pos := strings.ToLower(strings.TrimSpace(position))
+	for x := 1; x <= 100; x++ {
+		if !occupied[[2]int{x, 0}] {
+			return x, 0
+		}
+	}
+	return 1, 0
+}
+
+// SetLayout updates a peer's 2D coordinate, Cmd/Ctrl swap flag, and/or mouse/scroll scaling.
+func (d *Daemon) SetLayout(peerKey string, upd LayoutUpdate) error {
+	if upd.Position == "" && upd.SwapCmdCtrl == nil && upd.MouseScale == nil && upd.ScrollScale == nil && upd.InvertScroll == nil {
+		return errors.New("nothing to update: specify position or at least one option")
+	}
+	var hasPos bool
+	var newX, newY int
+	if strings.TrimSpace(upd.Position) != "" {
+		x, y, _, err := config.ParsePosition(upd.Position)
+		if err != nil {
+			return err
+		}
+		newX, newY = x, y
+		hasPos = true
+	}
+	if upd.MouseScale != nil && (*upd.MouseScale < 0 || *upd.MouseScale > 10) {
+		return fmt.Errorf("invalid mouse_scale %v (expected 0 for auto, or 0.1..10.0)", *upd.MouseScale)
+	}
+	if upd.ScrollScale != nil && (*upd.ScrollScale < 0 || *upd.ScrollScale > 10) {
+		return fmt.Errorf("invalid scroll_scale %v (expected 0 for default, or 0.1..10.0)", *upd.ScrollScale)
+	}
+
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	idx, ok := d.cfg.FindPeerByNameOrID(peerKey)
 	if !ok {
+		d.mu.Unlock()
 		return fmt.Errorf("peer %q not found", peerKey)
 	}
-	d.cfg.Peers[idx].Position = pos
-	if swapCmdCtrl != nil {
-		d.cfg.Peers[idx].SwapCmdCtrl = *swapCmdCtrl
+	if hasPos {
+		for i, p := range d.cfg.Peers {
+			if i == idx {
+				continue
+			}
+			px, py := p.Coord()
+			if px == newX && py == newY {
+				d.mu.Unlock()
+				return fmt.Errorf("coordinate %s is already occupied by peer %q", config.FormatCoord(newX, newY), p.Name)
+			}
+		}
+		d.cfg.Peers[idx].SetCoord(newX, newY)
 	}
-	return config.SaveMasterConfig(d.configDir, d.cfg)
+	if upd.SwapCmdCtrl != nil {
+		d.cfg.Peers[idx].SwapCmdCtrl = *upd.SwapCmdCtrl
+	}
+	if upd.MouseScale != nil {
+		d.cfg.Peers[idx].MouseScale = *upd.MouseScale
+	}
+	if upd.ScrollScale != nil {
+		d.cfg.Peers[idx].ScrollScale = *upd.ScrollScale
+	}
+	if upd.InvertScroll != nil {
+		d.cfg.Peers[idx].InvertScroll = *upd.InvertScroll
+	}
+	err := config.SaveMasterConfig(d.configDir, d.cfg)
+	d.mu.Unlock()
+	if err == nil {
+		d.router.syncActivePeerConfig()
+	}
+	return err
 }
 
 // AddPeer adds or updates a peer offline and starts its auto-reconnect loop.
@@ -694,19 +814,55 @@ func (d *Daemon) findPeer(key string) (config.PeerRecord, error) {
 	return d.cfg.Peers[idx], nil
 }
 
-func (d *Daemon) findConnectedPeerByPosition(edge kvm.Edge) (config.PeerRecord, bool) {
+func (d *Daemon) findConnectedNeighbor(fromX, fromY int, dir kvm.Edge) (peer config.PeerRecord, isLocal bool, ok bool) {
+	dx, dy := kvm.EdgeOffset(dir)
+	if dx == 0 && dy == 0 {
+		return config.PeerRecord{}, false, false
+	}
+	tx, ty := fromX+dx, fromY+dy
+	if tx == 0 && ty == 0 {
+		return config.PeerRecord{}, true, true
+	}
 	d.mu.Lock()
 	peers := append([]config.PeerRecord(nil), d.cfg.Peers...)
 	d.mu.Unlock()
 	for _, p := range peers {
-		if !p.Enabled || kvm.ParseEdge(p.Position) != edge {
+		if !p.Enabled {
+			continue
+		}
+		px, py := p.Coord()
+		if px != tx || py != ty {
 			continue
 		}
 		if pc := d.getController(p.NodeID); pc != nil && pc.isConnected() {
-			return p, true
+			return p, false, true
 		}
 	}
-	return config.PeerRecord{}, false
+	return config.PeerRecord{}, false, false
+}
+
+func (d *Daemon) leaveEdgesForPeer(peer config.PeerRecord) []kvm.Edge {
+	px, py := peer.Coord()
+	var edges []kvm.Edge
+	for _, dir := range []kvm.Edge{kvm.EdgeLeft, kvm.EdgeRight, kvm.EdgeUp, kvm.EdgeDown} {
+		if _, _, ok := d.findConnectedNeighbor(px, py, dir); ok {
+			edges = append(edges, dir)
+		}
+	}
+	if len(edges) == 0 {
+		// Island fallback: if bridge peer disconnected, always allow returning toward Master (0,0).
+		edges = []kvm.Edge{kvm.EdgeTowardOrigin(px, py)}
+	}
+	return edges
+}
+
+func (d *Daemon) masterCoordScale() float64 {
+	if d.router != nil && d.router.capturer != nil {
+		if s := d.router.capturer.CoordScale(); s > 0 {
+			return s
+		}
+	}
+	return 1.0
 }
 
 func (d *Daemon) updatePeerEndpoint(nodeID, ip string, port int, hostname string, enableIfDisabled bool) {
@@ -903,17 +1059,29 @@ func (d *Daemon) ipcMux() *http.ServeMux {
 			return
 		}
 		var req struct {
-			Token       string `json:"token"`
-			Addr        string `json:"addr"`
-			Position    string `json:"position"`
-			Name        string `json:"name"`
-			SwapCmdCtrl bool   `json:"swap_cmd_ctrl"`
+			Token        string  `json:"token"`
+			Addr         string  `json:"addr"`
+			Position     string  `json:"position"`
+			Name         string  `json:"name"`
+			SwapCmdCtrl  bool    `json:"swap_cmd_ctrl"`
+			MouseScale   float64 `json:"mouse_scale"`
+			ScrollScale  float64 `json:"scroll_scale"`
+			InvertScroll bool    `json:"invert_scroll"`
 		}
 		if err := ipc.ReadJSON(r, &req); err != nil || req.Token == "" {
 			ipc.WriteError(w, http.StatusBadRequest, "token is required")
 			return
 		}
-		rec, err := d.Pair(r.Context(), req.Token, req.Addr, req.Position, req.Name, req.SwapCmdCtrl)
+		rec, err := d.PairWithOptions(r.Context(), PairOptions{
+			Token:        req.Token,
+			Addr:         req.Addr,
+			Position:     req.Position,
+			Name:         req.Name,
+			SwapCmdCtrl:  req.SwapCmdCtrl,
+			MouseScale:   req.MouseScale,
+			ScrollScale:  req.ScrollScale,
+			InvertScroll: req.InvertScroll,
+		})
 		if err != nil {
 			ipc.WriteError(w, http.StatusBadGateway, err.Error())
 			return
@@ -951,15 +1119,14 @@ func (d *Daemon) ipcMux() *http.ServeMux {
 			return
 		}
 		var req struct {
-			Peer        string `json:"peer"`
-			Position    string `json:"position"`
-			SwapCmdCtrl *bool  `json:"swap_cmd_ctrl"`
+			Peer string `json:"peer"`
+			LayoutUpdate
 		}
-		if err := ipc.ReadJSON(r, &req); err != nil || req.Peer == "" || req.Position == "" {
-			ipc.WriteError(w, http.StatusBadRequest, "peer and position are required")
+		if err := ipc.ReadJSON(r, &req); err != nil || req.Peer == "" {
+			ipc.WriteError(w, http.StatusBadRequest, "peer is required")
 			return
 		}
-		if err := d.SetLayout(req.Peer, req.Position, req.SwapCmdCtrl); err != nil {
+		if err := d.SetLayout(req.Peer, req.LayoutUpdate); err != nil {
 			ipc.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -987,13 +1154,37 @@ func (d *Daemon) ipcMux() *http.ServeMux {
 			ipc.WriteError(w, http.StatusBadRequest, "invalid SHA-256 fingerprint hex")
 			return
 		}
-		if p.Position == "" {
+		if p.Position == "" && p.PosX == nil && p.PosY == nil {
 			p.Position = "right"
 		}
-		if !validPosition(p.Position) {
-			ipc.WriteError(w, http.StatusBadRequest, "invalid position")
-			return
+		if p.PosX != nil && p.PosY != nil {
+			if *p.PosX == 0 && *p.PosY == 0 {
+				ipc.WriteError(w, http.StatusBadRequest, "coordinate (0,0) is reserved for master")
+				return
+			}
+			p.SetCoord(*p.PosX, *p.PosY)
+		} else {
+			x, y, _, err := config.ParsePosition(p.Position)
+			if err != nil {
+				ipc.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			p.SetCoord(x, y)
 		}
+		px, py := p.Coord()
+		d.mu.Lock()
+		for _, existing := range d.cfg.Peers {
+			if strings.EqualFold(existing.Fingerprint, p.Fingerprint) || existing.NodeID == p.NodeID {
+				continue
+			}
+			ex, ey := existing.Coord()
+			if ex == px && ey == py {
+				d.mu.Unlock()
+				ipc.WriteError(w, http.StatusBadRequest, fmt.Sprintf("coordinate %s is already occupied by peer %q", config.FormatCoord(px, py), existing.Name))
+				return
+			}
+		}
+		d.mu.Unlock()
 		p.Fingerprint = strings.ToLower(p.Fingerprint)
 		p.Enabled = true
 		if err := d.AddPeer(p); err != nil {
@@ -1018,6 +1209,16 @@ func (d *Daemon) ipcMux() *http.ServeMux {
 			return
 		}
 		ipc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if !ipc.RequireMethod(w, r, http.MethodPost) {
+			return
+		}
+		ipc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			d.Close()
+		}()
 	})
 	return mux
 }
