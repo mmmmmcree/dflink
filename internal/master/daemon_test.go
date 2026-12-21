@@ -802,3 +802,170 @@ func TestSlowClipboardDoesNotBlockLeave(t *testing.T) {
 		t.Fatalf("leave took too long (%v); clipboard blocked SendLeave", elapsed)
 	}
 }
+
+type dualRoleNode struct {
+	dir  string
+	m    *Daemon
+	mCap *kvm.MockCapturer
+	s    *slave.Agent
+	sInj *kvm.MockInjector
+}
+
+func startDualRoleNode(t *testing.T, ctx context.Context, name string) *dualRoleNode {
+	t.Helper()
+	dir := t.TempDir()
+
+	scfg, err := config.LoadSlaveConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scfg.Name = name
+	scfg.ListenAddr = "127.0.0.1:0"
+	scfg.IPCPort = 0
+	if err := config.SaveSlaveConfig(dir, scfg); err != nil {
+		t.Fatal(err)
+	}
+	sInj := kvm.NewMockInjector(1920, 1080)
+	s, err := slave.New(slave.Options{
+		ConfigDir:           dir,
+		DisableIPC:          false,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		PingInterval:        200 * time.Millisecond,
+		PongTimeout:         2 * time.Second,
+		Logger:              log.New(io.Discard, "", 0),
+		Injector:            sInj,
+		Clipboard:           &kvm.MockClipboard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	mcfg, err := config.LoadMasterConfig(dir)
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	mcfg.Name = name
+	mcfg.IPCPort = 0
+	mcfg.AutoReconnect = false
+	if err := config.SaveMasterConfig(dir, mcfg); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	mCap := kvm.NewMockCapturer(1920, 1080)
+	m, err := New(Options{
+		ConfigDir:            dir,
+		DisableIPC:           false,
+		DisableAutoReconnect: true,
+		Capturer:             mCap,
+		Clipboard:            &kvm.MockClipboard{},
+		PingInterval:         200 * time.Millisecond,
+		PongTimeout:          2 * time.Second,
+		Logger:               log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := m.Start(ctx); err != nil {
+		m.Close()
+		s.Close()
+		t.Fatal(err)
+	}
+	return &dualRoleNode{dir: dir, m: m, mCap: mCap, s: s, sInj: sInj}
+}
+
+func (n *dualRoleNode) close() {
+	n.m.Close()
+	n.s.Close()
+}
+
+func TestMutualMasterSlaveYieldPreventsDeadlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	nodeA := startDualRoleNode(t, ctx, "nodeA")
+	defer nodeA.close()
+	nodeB := startDualRoleNode(t, ctx, "nodeB")
+	defer nodeB.close()
+
+	tokB := nodeB.s.StartPairingWindow(2 * time.Minute)
+	if _, err := nodeA.m.Pair(ctx, tokB.Token, nodeB.s.ControlAddr(), "-1,0", "nodeB", false); err != nil {
+		t.Fatal(err)
+	}
+	tokA := nodeA.s.StartPairingWindow(2 * time.Minute)
+	if _, err := nodeB.m.Pair(ctx, tokA.Token, nodeA.s.ControlAddr(), "1,0", "nodeA", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// nodeA controls nodeB.
+	if err := nodeA.m.FocusPeer("nodeB"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return nodeA.mCap.IsRemoteActive() && nodeA.m.Status().ActiveFocus == "nodeB" && nodeB.s.Status().RemoteControlled
+	}, "nodeA controls nodeB")
+
+	// While nodeA controls nodeB, nodeB takes focus toward nodeA -> nodeA must gracefully yield back to local.
+	if err := nodeB.m.FocusPeer("nodeA"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !nodeA.mCap.IsRemoteActive() && nodeA.m.Status().ActiveFocus == "local" &&
+			nodeB.mCap.IsRemoteActive() && nodeB.m.Status().ActiveFocus == "nodeA" && nodeA.s.Status().RemoteControlled
+	}, "nodeA yielded to local while nodeB controls nodeA")
+
+	// Reverse back: nodeA takes focus toward nodeB -> nodeB must gracefully yield back to local.
+	if err := nodeA.m.FocusPeer("nodeB"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !nodeB.mCap.IsRemoteActive() && nodeB.m.Status().ActiveFocus == "local" &&
+			nodeA.mCap.IsRemoteActive() && nodeA.m.Status().ActiveFocus == "nodeB" && nodeB.s.Status().RemoteControlled
+	}, "nodeB yielded to local while nodeA controls nodeB")
+}
+
+func TestMutualMasterSlaveSimultaneousSwitchNeverDeadlocks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	nodeA := startDualRoleNode(t, ctx, "nodeA")
+	defer nodeA.close()
+	nodeB := startDualRoleNode(t, ctx, "nodeB")
+	defer nodeB.close()
+
+	tokB := nodeB.s.StartPairingWindow(2 * time.Minute)
+	if _, err := nodeA.m.Pair(ctx, tokB.Token, nodeB.s.ControlAddr(), "-1,0", "nodeB", false); err != nil {
+		t.Fatal(err)
+	}
+	tokA := nodeA.s.StartPairingWindow(2 * time.Minute)
+	if _, err := nodeB.m.Pair(ctx, tokA.Token, nodeA.s.ControlAddr(), "1,0", "nodeA", false); err != nil {
+		t.Fatal(err)
+	}
+
+	for round := 0; round < 3; round++ {
+		_ = nodeA.m.FocusPeer("local")
+		_ = nodeB.m.FocusPeer("local")
+		start := make(chan struct{})
+		done := make(chan struct{}, 2)
+		go func() {
+			<-start
+			_ = nodeA.m.FocusPeer("nodeB")
+			done <- struct{}{}
+		}()
+		go func() {
+			<-start
+			_ = nodeB.m.FocusPeer("nodeA")
+			done <- struct{}{}
+		}()
+		close(start)
+		<-done
+		<-done
+		waitForCondition(t, 2*time.Second, func() bool {
+			return !(nodeA.mCap.IsRemoteActive() && nodeB.mCap.IsRemoteActive())
+		}, "both nodes must never stay locked in remote capture simultaneously")
+	}
+}

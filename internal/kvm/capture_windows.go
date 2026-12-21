@@ -311,7 +311,7 @@ func winRawInputWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			)
 			if r != ^uintptr(0) && uint32(r) != ^uint32(0) && r >= unsafe.Sizeof(winRawInputHeader{}) {
 				raw := *(*winRawInputMouse)(unsafe.Pointer(&buf[0]))
-				if raw.Header.Type == rimTypeMouse && (raw.Mouse.Flags&mouseMoveAbsolute) == 0 {
+				if raw.Header.Type == rimTypeMouse && raw.Header.Device != 0 && (raw.Mouse.Flags&mouseMoveAbsolute) == 0 {
 					c.handleRawMouseDelta(int(raw.Mouse.LastX), int(raw.Mouse.LastY))
 				}
 			}

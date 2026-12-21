@@ -35,6 +35,7 @@ type Options struct {
 	DisableAutoReconnect  bool
 	PingInterval          time.Duration
 	PongTimeout           time.Duration
+	YieldLocalSlave       func() bool
 	Logger                *log.Logger
 }
 
@@ -1057,10 +1058,17 @@ func (d *Daemon) ipcMux() *http.ServeMux {
 			return
 		}
 		var req struct {
-			Target string `json:"target"`
+			Target       string `json:"target"`
+			OnlyIfRemote bool   `json:"only_if_remote,omitempty"`
 		}
 		_ = ipc.ReadJSON(r, &req)
-		if err := d.FocusPeer(req.Target); err != nil {
+		var err error
+		if req.OnlyIfRemote && (strings.EqualFold(strings.TrimSpace(req.Target), "local") || strings.TrimSpace(req.Target) == "") {
+			err = d.router.FocusLocalIfRemote()
+		} else {
+			err = d.FocusPeer(req.Target)
+		}
+		if err != nil {
 			ipc.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}

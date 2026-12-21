@@ -41,6 +41,7 @@ type Options struct {
 	DisableIPC          bool
 	PingInterval        time.Duration
 	PongTimeout         time.Duration
+	ReleaseLocalMaster  func()
 	Logger              *log.Logger
 }
 
@@ -60,9 +61,10 @@ type StatusSnapshot struct {
 	InputReady      bool                   `json:"input_ready"`
 	Elevated        *bool                  `json:"elevated,omitempty"`
 	InputError      string                 `json:"input_error,omitempty"`
-	MasterConnected bool                   `json:"master_connected"`
-	ConnectedMaster string                 `json:"connected_master,omitempty"`
-	PairingActive   bool                   `json:"pairing_active"`
+	MasterConnected  bool                   `json:"master_connected"`
+	ConnectedMaster  string                 `json:"connected_master,omitempty"`
+	RemoteControlled bool                   `json:"remote_controlled,omitempty"`
+	PairingActive    bool                   `json:"pairing_active"`
 	PairingExpires  string                 `json:"pairing_expires,omitempty"`
 	TrustedMasters  []config.TrustedMaster `json:"trusted_masters"`
 }
@@ -85,10 +87,11 @@ type Agent struct {
 	pairToken      string
 	pairExpiry     time.Time
 	pairFailures   int
-	activeSess     *tunnel.Session
-	activeMasterID string
-	activeEnterSeq uint64
-	inputReady     bool
+	activeSess       *tunnel.Session
+	activeMasterID   string
+	activeEnterSeq   uint64
+	remoteControlled bool
+	inputReady       bool
 	inputErr       string
 	closed         bool
 
@@ -378,9 +381,10 @@ func (a *Agent) Status() StatusSnapshot {
 		InputReady:      a.inputReady,
 		Elevated:        elev,
 		InputError:      inputErr,
-		MasterConnected: a.activeSess != nil && !a.activeSess.IsClosed(),
-		ConnectedMaster: a.activeMasterID,
-		PairingActive:   pairActive,
+		MasterConnected:  a.activeSess != nil && !a.activeSess.IsClosed(),
+		ConnectedMaster:  a.activeMasterID,
+		RemoteControlled: a.remoteControlled,
+		PairingActive:    pairActive,
 		PairingExpires:  pairExp,
 		TrustedMasters:  append([]config.TrustedMaster(nil), a.cfg.TrustedMasters...),
 	}
@@ -405,6 +409,55 @@ func (a *Agent) isInputReady() bool {
 	return a.inputReady
 }
 
+// notifyLocalMasterRelease asks a co-located Master daemon (if running on the same machine)
+// to release remote capture so both sides can never simultaneously lock each other.
+func (a *Agent) notifyLocalMasterRelease() {
+	if a.opts.ReleaseLocalMaster != nil {
+		a.opts.ReleaseLocalMaster()
+		return
+	}
+	if a.configDir == "" || a.opts.DisableIPC {
+		return
+	}
+	cli, err := ipc.NewClient(a.configDir, "master")
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	var resp struct {
+		ActiveFocus string `json:"active_focus"`
+	}
+	if err := cli.Post(ctx, "/v1/focus", map[string]any{"target": "local", "only_if_remote": true}, &resp); err == nil {
+		a.logger.Printf("released co-located master focus -> %s", resp.ActiveFocus)
+	}
+}
+
+// YieldRemoteFocus releases remote control held by an incoming Master and sends FrameLeave(EdgeNone)
+// so a co-located Master can safely switch focus outward without mutual deadlock.
+func (a *Agent) YieldRemoteFocus() bool {
+	a.mu.Lock()
+	if !a.remoteControlled || a.activeSess == nil || a.activeSess.IsClosed() {
+		a.remoteControlled = false
+		a.mu.Unlock()
+		return false
+	}
+	a.remoteControlled = false
+	sess := a.activeSess
+	seq := a.activeEnterSeq
+	a.mu.Unlock()
+
+	if a.inputQ != nil {
+		a.inputQ.ClearMoves()
+		a.inputQ.EnqueueReleaseAll()
+	} else {
+		_ = a.injector.ReleaseAll()
+	}
+	a.logger.Printf("yielding remote focus (seq=%d) to local master", seq)
+	_ = sess.SendLeave(proto.LeaveMsg{Edge: "", Pos: 0.5, Seq: seq})
+	return true
+}
+
 // onLocalLeave dispatches asynchronously so the tunnel read loop never deadlocks on clipboard/TLS write.
 // FrameLeave is sent FIRST before clipboard sync so a slow clipboard can never trap focus on Slave.
 func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
@@ -414,6 +467,7 @@ func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 	go func() {
 		defer a.leaveInFlight.Store(false)
 		a.mu.Lock()
+		a.remoteControlled = false
 		sess := a.activeSess
 		seq := a.activeEnterSeq
 		clipSync := a.cfg.ClipboardSync
@@ -650,13 +704,22 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		ack.ErrorMessage = resetErr.Error()
 	}
 
-	sess := tunnel.NewSession(tc, tunnel.Options{
+	var sess *tunnel.Session
+	sess = tunnel.NewSession(tc, tunnel.Options{
 		PingInterval: a.opts.PingInterval,
 		PongTimeout:  a.opts.PongTimeout,
 		SendPings:    false,
 		OnEnter: func(msg proto.EnterMsg) {
+			// Release any co-located Master focus BEFORE marking remoteControlled=true
+			// so observers never see RemoteControlled while a previous /v1/focus local IPC is still in flight.
+			a.notifyLocalMasterRelease()
 			a.mu.Lock()
+			if a.activeSess != sess {
+				a.mu.Unlock()
+				return
+			}
 			a.activeEnterSeq = msg.Seq
+			a.remoteControlled = true
 			a.mu.Unlock()
 			a.logger.Printf("enter edge=%s pos=%.2f leave=%v", msg.Edge, msg.Pos, msg.LeaveEdges)
 			leaveEdges := parseLeaveEdges(msg.LeaveEdges, msg.ReturnEdge)
@@ -698,6 +761,9 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			}
 		},
 		OnReleaseAll: func() {
+			a.mu.Lock()
+			a.remoteControlled = false
+			a.mu.Unlock()
 			if a.inputQ != nil {
 				a.inputQ.EnqueueReleaseAll()
 			} else {
@@ -741,6 +807,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	prevSess := a.activeSess
 	a.activeSess = sess
 	a.activeMasterID = trusted.NodeID
+	a.remoteControlled = false
 	a.mu.Unlock()
 
 	if prevSess != nil {
@@ -798,6 +865,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		a.activeSess = nil
 		a.activeMasterID = ""
 		a.activeEnterSeq = 0
+		a.remoteControlled = false
 	}
 	a.mu.Unlock()
 	if isCurrent {
@@ -864,6 +932,13 @@ func (a *Agent) ipcMux() *http.ServeMux {
 			return
 		}
 		ipc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("/v1/yield", func(w http.ResponseWriter, r *http.Request) {
+		if !ipc.RequireMethod(w, r, http.MethodPost) {
+			return
+		}
+		yielded := a.YieldRemoteFocus()
+		ipc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true, "yielded": yielded})
 	})
 	mux.HandleFunc("/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		if !ipc.RequireMethod(w, r, http.MethodPost) {

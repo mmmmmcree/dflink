@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"dflink/internal/config"
+	"dflink/internal/ipc"
 	"dflink/internal/kvm"
 	"dflink/internal/proto"
 	"dflink/internal/tunnel"
@@ -33,6 +35,7 @@ type Router struct {
 	activeEnterSeq uint64
 	captureReady   bool
 	captureErr     string
+	pendingRelease map[string]chan struct{}
 
 	sendMu     sync.Mutex
 	sendNotify chan struct{}
@@ -49,11 +52,12 @@ type Router struct {
 
 func newRouter(d *Daemon, cap kvm.Capturer, clip kvm.Clipboard) *Router {
 	return &Router{
-		daemon:     d,
-		capturer:   cap,
-		clipboard:  clip,
-		sendNotify: make(chan struct{}, 1),
-		stopCh:     make(chan struct{}),
+		daemon:         d,
+		capturer:       cap,
+		clipboard:      clip,
+		pendingRelease: make(map[string]chan struct{}),
+		sendNotify:     make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
 	}
 }
 
@@ -289,7 +293,66 @@ func (r *Router) buildEnterMsg(peer config.PeerRecord, pc *peerController, entry
 	}
 }
 
+// yieldLocalSlave notifies a co-located Slave daemon (if running) to release any incoming
+// remote control BEFORE this Master takes focusMutex and enters remote capture.
+func (r *Router) yieldLocalSlave() {
+	if r.daemon.opts.YieldLocalSlave != nil {
+		r.daemon.opts.YieldLocalSlave()
+		return
+	}
+	if r.daemon.configDir == "" || r.daemon.opts.DisableIPC {
+		return
+	}
+	cli, err := ipc.NewClient(r.daemon.configDir, "slave")
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	var resp struct {
+		Yielded bool `json:"yielded"`
+	}
+	if err := cli.Post(ctx, "/v1/yield", map[string]any{}, &resp); err == nil && resp.Yielded {
+		r.daemon.logger.Printf("yielded co-located slave remote focus before switching focus")
+	}
+}
+
+func (r *Router) releasePeerAsync(peerID string, sess *tunnel.Session) {
+	if peerID == "" || sess == nil || sess.IsClosed() {
+		return
+	}
+	ch := make(chan struct{})
+	r.mu.Lock()
+	r.pendingRelease[peerID] = ch
+	r.mu.Unlock()
+	go func(s *tunnel.Session, pid string, done chan struct{}) {
+		defer func() {
+			r.mu.Lock()
+			if r.pendingRelease[pid] == done {
+				delete(r.pendingRelease, pid)
+			}
+			r.mu.Unlock()
+			close(done)
+		}()
+		_ = s.SendReleaseAll()
+	}(sess, peerID, ch)
+}
+
+func (r *Router) waitPendingRelease(peerID string) {
+	r.mu.Lock()
+	ch := r.pendingRelease[peerID]
+	r.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64) error {
+	r.yieldLocalSlave()
 	r.focusMu.Lock()
 	defer r.focusMu.Unlock()
 
@@ -312,11 +375,12 @@ func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64)
 	r.mu.Unlock()
 	if prev != "" && prev != peerID {
 		if prevPC := r.daemon.getController(prev); prevPC != nil {
-			if prevSess := prevPC.activeSession(); prevSess != nil && !prevSess.IsClosed() {
-				go func(s *tunnel.Session) { _ = s.SendReleaseAll() }(prevSess)
-			}
+			r.releasePeerAsync(prev, prevPC.activeSession())
 		}
 	}
+
+	// Ensure any prior async ReleaseAll for peerID is written on TCP BEFORE this new Enter.
+	r.waitPendingRelease(peerID)
 
 	slaveEdge := kvm.OppositeEdge(fromEdge)
 	if slaveEdge == kvm.EdgeNone {
@@ -380,10 +444,9 @@ func (r *Router) switchPeerToPeer(fromPeerID string, expectedSeq uint64, toPeerI
 	}
 
 	if fromPC := r.daemon.getController(fromPeerID); fromPC != nil {
-		if fromSess := fromPC.activeSession(); fromSess != nil && !fromSess.IsClosed() {
-			go func(s *tunnel.Session) { _ = s.SendReleaseAll() }(fromSess)
-		}
+		r.releasePeerAsync(fromPeerID, fromPC.activeSession())
 	}
+	r.waitPendingRelease(toPeerID)
 
 	entryEdge := kvm.OppositeEdge(leaveEdge)
 	if entryEdge == kvm.EdgeNone {
@@ -476,9 +539,7 @@ func (r *Router) returnToLocalIfMatch(expectedPeerID string, expectedSeq uint64,
 	}
 	if prev != "" {
 		if pc := r.daemon.getController(prev); pc != nil {
-			if sess := pc.activeSession(); sess != nil && !sess.IsClosed() {
-				go func(s *tunnel.Session) { _ = s.SendReleaseAll() }(sess)
-			}
+			r.releasePeerAsync(prev, pc.activeSession())
 		}
 		r.daemon.logger.Printf("focus -> local")
 	}
@@ -534,5 +595,16 @@ func (r *Router) FocusPeer(peerKey string) error {
 
 // FocusLocal returns KVM focus immediately to the local Master machine.
 func (r *Router) FocusLocal() error {
+	return r.returnToLocal(kvm.EdgeNone, 0.5)
+}
+
+// FocusLocalIfRemote returns KVM focus to local only if Master is currently focused on a remote peer.
+func (r *Router) FocusLocalIfRemote() error {
+	r.mu.Lock()
+	active := r.activePeerID != ""
+	r.mu.Unlock()
+	if !active {
+		return nil
+	}
 	return r.returnToLocal(kvm.EdgeNone, 0.5)
 }

@@ -580,7 +580,11 @@ func cmdSlave(args []string) error {
 		if st.InputError != "" {
 			fmt.Printf("Input error: %s\n", st.InputError)
 		}
-		fmt.Printf("Master connected: %v | Trusted masters: %d | Pairing active: %v\n", st.MasterConnected, len(st.TrustedMasters), st.PairingActive)
+		remoteStr := ""
+		if st.RemoteControlled {
+			remoteStr = " | Remote controlled: true"
+		}
+		fmt.Printf("Master connected: %v%s | Trusted masters: %d | Pairing active: %v\n", st.MasterConnected, remoteStr, len(st.TrustedMasters), st.PairingActive)
 		return nil
 
 	case "service":
