@@ -3,10 +3,14 @@
 package kvm
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
+	"time"
 )
+
+const linuxClipboardTimeout = 1500 * time.Millisecond
 
 type linuxClipboard struct{}
 
@@ -22,7 +26,9 @@ func (l *linuxClipboard) ReadText() (string, error) {
 			return "", false
 		}
 		foundTool = true
-		out, err := exec.Command(p, args...).Output()
+		ctx, cancel := context.WithTimeout(context.Background(), linuxClipboardTimeout)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, p, args...).Output()
 		if err != nil {
 			return "", false
 		}
@@ -52,7 +58,9 @@ func (l *linuxClipboard) WriteText(text string) error {
 		if err != nil {
 			return false, nil
 		}
-		cmd := exec.Command(p, args...)
+		ctx, cancel := context.WithTimeout(context.Background(), linuxClipboardTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, p, args...)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return true, err

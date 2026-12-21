@@ -7,6 +7,7 @@ import (
 
 	"dflink/internal/kvm"
 	"dflink/internal/proto"
+	"dflink/internal/tunnel"
 )
 
 // Router routes Master's captured mouse/keyboard/clipboard events either locally
@@ -16,11 +17,13 @@ type Router struct {
 	capturer  kvm.Capturer
 	clipboard kvm.Clipboard
 
-	focusMu      sync.Mutex // serializes switchToPeer / returnToLocal OS capture transitions
-	mu           sync.Mutex
-	activePeerID string // "" = local master
-	captureReady bool
-	captureErr   string
+	focusMu        sync.Mutex // serializes switchToPeer / returnToLocal OS capture transitions
+	mu             sync.Mutex
+	activePeerID   string // "" = local master
+	enterSeq       uint64
+	activeEnterSeq uint64
+	captureReady   bool
+	captureErr     string
 }
 
 func newRouter(d *Daemon, cap kvm.Capturer, clip kvm.Clipboard) *Router {
@@ -131,70 +134,82 @@ func (r *Router) switchToPeer(peerID string, masterEdge kvm.Edge, normPos float6
 		}
 	}
 
-	if r.daemon.clipboardSyncEnabled() && r.clipboard != nil {
-		if text, err := r.clipboard.ReadText(); err == nil && text != "" {
-			_ = sess.SendClipboard(text)
-		}
-	}
-
 	slaveEdge := kvm.OppositeEdge(masterEdge)
 	if slaveEdge == kvm.EdgeNone {
 		slaveEdge = kvm.EdgeLeft
 	}
+	r.mu.Lock()
+	r.enterSeq++
+	seq := r.enterSeq
+	r.mu.Unlock()
+
 	if err := sess.SendEnter(proto.EnterMsg{
 		Edge:        string(slaveEdge),
 		Pos:         normPos,
 		ReturnEdge:  string(slaveEdge),
 		SwapCmdCtrl: peer.SwapCmdCtrl,
+		Seq:         seq,
 	}); err != nil {
 		return err
 	}
 
 	r.mu.Lock()
 	r.activePeerID = peerID
+	r.activeEnterSeq = seq
 	r.mu.Unlock()
 
 	if r.capturer != nil {
 		_ = r.capturer.SetRemoteCapture(true, kvm.EdgeNone, 0)
+	}
+	if r.daemon.clipboardSyncEnabled() && r.clipboard != nil {
+		go func(s *tunnel.Session) {
+			if text, err := r.clipboard.ReadText(); err == nil && text != "" {
+				_ = s.SendClipboard(text)
+			}
+		}(sess)
 	}
 	r.daemon.logger.Printf("focus -> slave %q (%s)", peer.Name, peerID)
 	return nil
 }
 
 func (r *Router) returnToLocal(warpEdge kvm.Edge, normPos float64) error {
+	return r.returnToLocalIfMatch("", 0, warpEdge, normPos)
+}
+
+func (r *Router) returnToLocalIfMatch(expectedPeerID string, expectedSeq uint64, warpEdge kvm.Edge, normPos float64) error {
 	r.focusMu.Lock()
 	defer r.focusMu.Unlock()
 
 	r.mu.Lock()
-	prev := r.activePeerID
-	r.activePeerID = ""
-	r.mu.Unlock()
-
-	if prev != "" {
-		if pc := r.daemon.getController(prev); pc != nil {
-			if sess := pc.activeSession(); sess != nil && !sess.IsClosed() {
-				_ = sess.SendReleaseAll()
-			}
+	if expectedPeerID != "" {
+		if r.activePeerID != expectedPeerID || (expectedSeq != 0 && expectedSeq != r.activeEnterSeq) {
+			r.mu.Unlock()
+			return nil
 		}
 	}
+	prev := r.activePeerID
+	r.activePeerID = ""
+	r.activeEnterSeq = 0
+	r.mu.Unlock()
+
+	// Restore local capture and cursor visibility FIRST so a stalled TCP write can never trap focus.
 	if r.capturer != nil {
 		_ = r.capturer.SetRemoteCapture(false, warpEdge, normPos)
 	}
 	if prev != "" {
+		if pc := r.daemon.getController(prev); pc != nil {
+			if sess := pc.activeSession(); sess != nil && !sess.IsClosed() {
+				go func(s *tunnel.Session) { _ = s.SendReleaseAll() }(sess)
+			}
+		}
 		r.daemon.logger.Printf("focus -> local")
 	}
 	return nil
 }
 
-func (r *Router) onPeerLeave(peerID string, slaveEdge kvm.Edge, normPos float64) {
-	r.mu.Lock()
-	active := r.activePeerID == peerID
-	r.mu.Unlock()
-	if !active {
-		return
-	}
+func (r *Router) onPeerLeave(peerID string, slaveEdge kvm.Edge, normPos float64, seq uint64) {
 	masterEdge := kvm.OppositeEdge(slaveEdge)
-	_ = r.returnToLocal(masterEdge, normPos)
+	_ = r.returnToLocalIfMatch(peerID, seq, masterEdge, normPos)
 }
 
 func (r *Router) onPeerClipboard(_ string, text string) {

@@ -2,7 +2,13 @@
 
 package kvm
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+	"time"
+)
+
+const darwinClipboardTimeout = 1500 * time.Millisecond
 
 type darwinClipboard struct{}
 
@@ -10,7 +16,9 @@ type darwinClipboard struct{}
 func NewClipboard() Clipboard { return &darwinClipboard{} }
 
 func (d *darwinClipboard) ReadText() (string, error) {
-	out, err := exec.Command("pbpaste").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "pbpaste").Output()
 	if err != nil {
 		return "", err
 	}
@@ -18,7 +26,9 @@ func (d *darwinClipboard) ReadText() (string, error) {
 }
 
 func (d *darwinClipboard) WriteText(text string) error {
-	cmd := exec.Command("pbcopy")
+	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pbcopy")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err

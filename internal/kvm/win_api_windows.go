@@ -25,6 +25,7 @@ var (
 	procGetCursorPos                  = modUser32.NewProc("GetCursorPos")
 	procSetCursorPos                  = modUser32.NewProc("SetCursorPos")
 	procSendInput                     = modUser32.NewProc("SendInput")
+	procGetAsyncKeyState              = modUser32.NewProc("GetAsyncKeyState")
 	procOpenClipboard                 = modUser32.NewProc("OpenClipboard")
 	procCloseClipboard                = modUser32.NewProc("CloseClipboard")
 	procEmptyClipboard                = modUser32.NewProc("EmptyClipboard")
@@ -95,6 +96,10 @@ const (
 
 	xbutton1 = 0x0001
 	xbutton2 = 0x0002
+
+	vkShift   = 0x10
+	vkControl = 0x11
+	vkMenu    = 0x12
 
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
@@ -187,4 +192,9 @@ func winSendInputs(inputs []winInput) uint32 {
 		unsafe.Sizeof(inputs[0]),
 	)
 	return uint32(r)
+}
+
+func winKeyIsDown(vk int) bool {
+	r, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
+	return (uint16(r) & 0x8000) != 0
 }

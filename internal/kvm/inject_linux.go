@@ -73,11 +73,11 @@ func (in *linuxInjector) Enter(entryEdge Edge, normPos float64, returnEdge Edge,
 		return nil
 	}
 	in.bounds = detectLinuxScreenRect(in.cfgW, in.cfgH)
-	x, y := in.bounds.EdgeEntryPoint(entryEdge, normPos, 6)
+	x, y := in.bounds.EdgeEntryPoint(entryEdge, normPos, 16)
 	in.vx, in.vy = x, y
 	in.returnEdge = returnEdge
 	in.swapCmdCtrl = swapCmdCtrl
-	in.cooldownEndMs = time.Now().UnixMilli() + 180
+	in.cooldownEndMs = time.Now().UnixMilli() + 300
 	in.wheelXAccum = 0
 	in.wheelYAccum = 0
 
@@ -111,8 +111,8 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 				ret := in.returnEdge
 				pos := b.EdgeNormPos(ret, in.vx, in.vy)
 				cb := in.onLeave
-				in.returnEdge = EdgeNone
-				in.cooldownEndMs = time.Now().UnixMilli() + 180
+				// Keep returnEdge and retry after cooldown so a missed leave can never trap focus.
+				in.cooldownEndMs = time.Now().UnixMilli() + 250
 				in.mu.Unlock()
 				cb(ret, pos)
 				return nil
@@ -207,7 +207,7 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 
 func (in *linuxInjector) releaseAllLocked() error {
 	dev := in.kmDev
-	in.returnEdge = EdgeNone
+	// Preserve returnEdge across ReleaseAll so async leave/release races can never trap focus.
 	in.wheelXAccum = 0
 	in.wheelYAccum = 0
 	for b := range in.pressedButtons {
@@ -247,6 +247,7 @@ func (in *linuxInjector) Reset(ctx context.Context) error {
 func (in *linuxInjector) Stop() error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	in.returnEdge = EdgeNone
 	_ = in.releaseAllLocked()
 	if in.kmDev != nil {
 		_ = ioctlVal(in.kmDev.Fd(), uiDevDestroy, 0)

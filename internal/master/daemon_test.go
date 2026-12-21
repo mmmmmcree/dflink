@@ -428,3 +428,176 @@ func TestAutoReconnectRespectsManualDisconnect(t *testing.T) {
 		t.Fatalf("autoLoop overrode manual disconnect: %+v", st.Peers)
 	}
 }
+
+type slowClipboard struct {
+	delay time.Duration
+	text  string
+}
+
+func (c *slowClipboard) ReadText() (string, error) {
+	time.Sleep(c.delay)
+	return c.text, nil
+}
+
+func (c *slowClipboard) WriteText(text string) error {
+	c.text = text
+	return nil
+}
+
+func TestSessionReplaceWhileFocusedSnapsToLocal(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, _, _ := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pairResp := s.StartPairingWindow(2 * time.Minute)
+	if _, err := m.Pair(ctx, pairResp.Token, s.ControlAddr(), "right", "mac-focus", false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.FocusPeer("mac-focus"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "mac-focus"
+	}, "focus active on mac-focus")
+
+	// Replacing the live session must snap focus back to local immediately instead of leaving cursor captured.
+	if _, err := m.ConnectDirect(ctx, s.ControlAddr(), "", false); err != nil {
+		t.Fatalf("ConnectDirect replace failed: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local"
+	}, "focus snapped back to local on session replace")
+}
+
+func TestReleaseAllAndStaleLeaveCannotTrapFocus(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, inj, _ := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pairResp := s.StartPairingWindow(2 * time.Minute)
+	peer, err := m.Pair(ctx, pairResp.Token, s.ControlAddr(), "right", "mac-seq", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First enter (seq 1): ReleaseAll on slave must not prevent leave from returning focus.
+	if err := m.FocusPeer("mac-seq"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "mac-seq"
+	}, "first enter active")
+	_ = inj.ReleaseAll()
+	inj.TriggerLeave(kvm.EdgeLeft, 0.5)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local"
+	}, "leave after ReleaseAll returns focus local")
+
+	// Second enter (seq 2): wait for TCP delivery of Enter(seq=2) via an ordered Input barrier.
+	inj.ClearEvents()
+	if err := m.FocusPeer("mac-seq"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "mac-seq"
+	}, "second enter active")
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputMouseMoveRel, DX: 1, DY: 0}})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return len(inj.Events()) >= 1
+	}, "slave processed second Enter before leave")
+
+	// Stale leave with seq 1 must be ignored.
+	m.router.onPeerLeave(peer.NodeID, kvm.EdgeLeft, 0.5, 1)
+	if !mCap.IsRemoteActive() || m.Status().ActiveFocus != "mac-seq" {
+		t.Fatalf("stale leave with old seq should have been ignored, got focus=%s active=%v", m.Status().ActiveFocus, mCap.IsRemoteActive())
+	}
+
+	// Real leave carries current seq (2) and returns focus cleanly.
+	inj.TriggerLeave(kvm.EdgeLeft, 0.5)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local"
+	}, "current leave returns focus local")
+}
+
+func TestSlowClipboardDoesNotBlockLeave(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveDir := t.TempDir()
+	scfg, err := config.LoadSlaveConfig(slaveDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scfg.Name = "slave-slow-clip"
+	scfg.ListenAddr = "127.0.0.1:0"
+	if err := config.SaveSlaveConfig(slaveDir, scfg); err != nil {
+		t.Fatal(err)
+	}
+	inj := kvm.NewMockInjector(1920, 1080)
+	s, err := slave.New(slave.Options{
+		ConfigDir:           slaveDir,
+		DisableIPC:          true,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		PingInterval:        100 * time.Millisecond,
+		PongTimeout:         1 * time.Second,
+		Logger:              log.New(io.Discard, "", 0),
+		Injector:            inj,
+		Clipboard:           &slowClipboard{delay: 1 * time.Second, text: "slow"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pairResp := s.StartPairingWindow(2 * time.Minute)
+	if _, err := m.Pair(ctx, pairResp.Token, s.ControlAddr(), "right", "slow-slave", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.FocusPeer("slow-slave"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "slow-slave"
+	}, "focus active on slow-slave")
+
+	start := time.Now()
+	inj.TriggerLeave(kvm.EdgeLeft, 0.5)
+	waitForCondition(t, 400*time.Millisecond, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local"
+	}, "leave must return focus immediately despite slow clipboard")
+	if elapsed := time.Since(start); elapsed >= 400*time.Millisecond {
+		t.Fatalf("leave took too long (%v); clipboard blocked SendLeave", elapsed)
+	}
+}

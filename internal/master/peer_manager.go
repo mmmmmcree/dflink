@@ -454,7 +454,7 @@ func (pc *peerController) attachHandshakedConn(
 		PongTimeout:  pc.daemon.opts.PongTimeout,
 		SendPings:    true,
 		OnLeave: func(msg proto.LeaveMsg) {
-			pc.daemon.router.onPeerLeave(peer.NodeID, kvm.ParseEdge(msg.Edge), msg.Pos)
+			pc.daemon.router.onPeerLeave(peer.NodeID, kvm.ParseEdge(msg.Edge), msg.Pos, msg.Seq)
 		},
 		OnClipboard: func(text string) {
 			pc.daemon.router.onPeerClipboard(peer.NodeID, text)
@@ -509,6 +509,8 @@ func (pc *peerController) attachHandshakedConn(
 	if oldSess != nil {
 		oldSess.Close(errors.New("replaced by newer connection"))
 	}
+	// Slave resets injector state on HELLO, so always snap focus back to local on session attach/replace.
+	pc.daemon.router.onPeerDisconnected(peer.NodeID)
 
 	pc.daemon.updatePeerEndpoint(peer.NodeID, saveIP, port, ack.Hostname, !fromAutoLoop)
 	pc.daemon.logger.Printf("connected to peer %q (%s) via %s (os=%s screen=%dx%d input_ready=%v)",

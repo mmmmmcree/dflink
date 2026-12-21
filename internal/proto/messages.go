@@ -33,11 +33,13 @@ type EnterMsg struct {
 	Pos         float64 `json:"pos"`         // normalized 0..1 coordinate along edge
 	ReturnEdge  string  `json:"return_edge"` // edge on slave that returns to master
 	SwapCmdCtrl bool    `json:"swap_cmd_ctrl,omitempty"`
+	Seq         uint64  `json:"seq,omitempty"`
 }
 
 type LeaveMsg struct {
 	Edge string  `json:"edge"` // edge crossed on slave (left|right|up|down)
 	Pos  float64 `json:"pos"`  // normalized 0..1 coordinate along edge
+	Seq  uint64  `json:"seq,omitempty"`
 }
 
 type ScreenInfoMsg struct {

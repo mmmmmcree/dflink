@@ -13,7 +13,10 @@ import (
 	"unsafe"
 )
 
-const winReturnCooldownMs = 180
+const (
+	winReturnCooldownMs = 300
+	winEdgeWarpInset    = 16
+)
 
 var (
 	activeWinCapturer atomic.Pointer[winCapturer]
@@ -26,6 +29,7 @@ type winCapturer struct {
 	mu           sync.Mutex
 	onEvent      func(CaptureEvent)
 	evCh         chan CaptureEvent
+	escapeCh     chan struct{}
 	stopCh       chan struct{}
 	threadID     uint32
 	boundsPtr    atomic.Pointer[Rect]
@@ -33,6 +37,9 @@ type winCapturer struct {
 	anchorY      int32
 	remoteActive atomic.Bool
 	cooldownEnd  atomic.Int64 // unix milliseconds
+	lastPosValid atomic.Bool
+	lastX        int32 // hook-thread only
+	lastY        int32 // hook-thread only
 	stopped      atomic.Bool
 	stopOnce     sync.Once
 
@@ -50,9 +57,10 @@ type winCapturer struct {
 // NewCapturer returns the native Windows LL-hook Capturer (zero CGO).
 func NewCapturer() Capturer {
 	c := &winCapturer{
-		evCh:   make(chan CaptureEvent, 2048),
-		stopCh: make(chan struct{}),
-		done:   make(chan struct{}),
+		evCh:     make(chan CaptureEvent, 2048),
+		escapeCh: make(chan struct{}, 1),
+		stopCh:   make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	b := GetVirtualScreenRect()
 	c.boundsPtr.Store(&b)
@@ -78,6 +86,22 @@ func (c *winCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) err
 	c.mu.Unlock()
 
 	activeWinCapturer.Store(c)
+
+	go func() {
+		for {
+			select {
+			case <-c.stopCh:
+				return
+			case <-c.escapeCh:
+				c.mu.Lock()
+				cb := c.onEvent
+				c.mu.Unlock()
+				if cb != nil {
+					cb(CaptureEvent{Kind: CaptureEscape})
+				}
+			}
+		}
+	}()
 
 	go func() {
 		for {
@@ -210,10 +234,17 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 		c.remoteActive.Store(true)
 	} else {
 		c.remoteActive.Store(false)
+		c.lastPosValid.Store(false)
 		c.cooldownEnd.Store(time.Now().UnixMilli() + winReturnCooldownMs)
 		if warpEdge != EdgeNone {
-			x, y := b.EdgeEntryPoint(warpEdge, normPos, 6)
+			x, y := b.EdgeEntryPoint(warpEdge, normPos, winEdgeWarpInset)
 			winSetCursorPos(x, y)
+		} else if gx, gy, ok := winGetCursorPos(); ok {
+			if gx <= b.X+2 || gx >= b.X+b.W-3 || gy <= b.Y+2 || gy >= b.Y+b.H-3 {
+				pm := GetPrimaryMonitorRect()
+				cx, cy := pm.Center()
+				winSetCursorPos(cx, cy)
+			}
 		}
 	}
 	return nil
@@ -245,6 +276,13 @@ func (c *winCapturer) emit(ev CaptureEvent) {
 	if c.stopped.Load() {
 		return
 	}
+	if ev.Kind == CaptureEscape {
+		select {
+		case c.escapeCh <- struct{}{}:
+		default:
+		}
+		return
+	}
 	select {
 	case c.evCh <- ev:
 	default:
@@ -265,26 +303,32 @@ func winMouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	}
 
 	if !c.remoteActive.Load() {
-		if wParam == wmMouseMove && time.Now().UnixMilli() >= c.cooldownEnd.Load() {
-			b := c.ScreenBounds()
-			x, y := int(ms.Pt.X), int(ms.Pt.Y)
-			var hit Edge
-			if x <= b.X {
-				hit = EdgeLeft
-			} else if x >= b.X+b.W-1 {
-				hit = EdgeRight
-			} else if y <= b.Y {
-				hit = EdgeUp
-			} else if y >= b.Y+b.H-1 {
-				hit = EdgeDown
-			}
-			if hit != EdgeNone {
-				c.cooldownEnd.Store(time.Now().UnixMilli() + 250)
-				c.emit(CaptureEvent{
-					Kind:    CaptureEdgeHit,
-					Edge:    hit,
-					NormPos: b.EdgeNormPos(hit, x, y),
-				})
+		if wParam == wmMouseMove {
+			hasLast := c.lastPosValid.Swap(true)
+			lx, ly := int(c.lastX), int(c.lastY)
+			c.lastX = ms.Pt.X
+			c.lastY = ms.Pt.Y
+			if hasLast && time.Now().UnixMilli() >= c.cooldownEnd.Load() {
+				b := c.ScreenBounds()
+				x, y := int(ms.Pt.X), int(ms.Pt.Y)
+				var hit Edge
+				if x <= b.X && x <= lx {
+					hit = EdgeLeft
+				} else if x >= b.X+b.W-1 && x >= lx {
+					hit = EdgeRight
+				} else if y <= b.Y && y <= ly {
+					hit = EdgeUp
+				} else if y >= b.Y+b.H-1 && y >= ly {
+					hit = EdgeDown
+				}
+				if hit != EdgeNone {
+					c.cooldownEnd.Store(time.Now().UnixMilli() + 250)
+					c.emit(CaptureEvent{
+						Kind:    CaptureEdgeHit,
+						Edge:    hit,
+						NormPos: b.EdgeNormPos(hit, x, y),
+					})
+				}
 			}
 		}
 		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
@@ -386,9 +430,15 @@ func winKeyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	remote := c.remoteActive.Load()
 
 	// Emergency escape: ScrollLock or Ctrl+Alt+Shift+Esc (only while remote).
-	if down && remote && (canon == KeyScrollLock || (canon == KeyEsc && ctrl && alt && shift)) {
-		c.emit(CaptureEvent{Kind: CaptureEscape})
-		return 1
+	// OR-in live GetAsyncKeyState so escape works even if modifier hook state desynced.
+	if down && remote {
+		escCtrl := ctrl || winKeyIsDown(vkControl)
+		escAlt := alt || winKeyIsDown(vkMenu)
+		escShift := shift || winKeyIsDown(vkShift)
+		if canon == KeyScrollLock || (canon == KeyEsc && escCtrl && escAlt && escShift) {
+			c.emit(CaptureEvent{Kind: CaptureEscape})
+			return 1
+		}
 	}
 
 	// Direction switch hotkeys: Ctrl+Alt+Arrow (only when local so remote IDE shortcuts still work).

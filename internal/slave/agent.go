@@ -83,13 +83,15 @@ type Agent struct {
 	pairFailures   int
 	activeSess     *tunnel.Session
 	activeMasterID string
+	activeEnterSeq uint64
 	inputReady     bool
 	inputErr       string
 	closed         bool
 
-	resetMu       sync.Mutex
-	leaveInFlight atomic.Bool
-	preAuthSem    chan struct{}
+	resetMu          sync.Mutex
+	leaveInFlight    atomic.Bool
+	clipSyncInFlight atomic.Bool
+	preAuthSem       chan struct{}
 	closedCh      chan struct{}
 	closeOnce     sync.Once
 
@@ -373,6 +375,7 @@ func (a *Agent) isInputReady() bool {
 }
 
 // onLocalLeave dispatches asynchronously so the tunnel read loop never deadlocks on clipboard/TLS write.
+// FrameLeave is sent FIRST before clipboard sync so a slow clipboard can never trap focus on Slave.
 func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 	if !a.leaveInFlight.CompareAndSwap(false, true) {
 		return
@@ -381,6 +384,7 @@ func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 		defer a.leaveInFlight.Store(false)
 		a.mu.Lock()
 		sess := a.activeSess
+		seq := a.activeEnterSeq
 		clipSync := a.cfg.ClipboardSync
 		a.mu.Unlock()
 
@@ -388,12 +392,16 @@ func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 		if sess == nil || sess.IsClosed() {
 			return
 		}
-		if clipSync {
-			if text, err := a.clipboard.ReadText(); err == nil && text != "" {
-				_ = sess.SendClipboard(text)
-			}
+		_ = sess.SendLeave(proto.LeaveMsg{Edge: string(edge), Pos: normPos, Seq: seq})
+
+		if clipSync && a.clipSyncInFlight.CompareAndSwap(false, true) {
+			go func(s *tunnel.Session) {
+				defer a.clipSyncInFlight.Store(false)
+				if text, err := a.clipboard.ReadText(); err == nil && text != "" {
+					_ = s.SendClipboard(text)
+				}
+			}(sess)
 		}
-		_ = sess.SendLeave(proto.LeaveMsg{Edge: string(edge), Pos: normPos})
 	}()
 }
 
@@ -610,6 +618,9 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		PongTimeout:  a.opts.PongTimeout,
 		SendPings:    false,
 		OnEnter: func(msg proto.EnterMsg) {
+			a.mu.Lock()
+			a.activeEnterSeq = msg.Seq
+			a.mu.Unlock()
 			_ = a.injector.Enter(kvm.ParseEdge(msg.Edge), msg.Pos, kvm.ParseEdge(msg.ReturnEdge), msg.SwapCmdCtrl)
 		},
 		OnInput: func(ev kvm.InputEvent) {
@@ -674,6 +685,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	if isCurrent {
 		a.activeSess = nil
 		a.activeMasterID = ""
+		a.activeEnterSeq = 0
 	}
 	a.mu.Unlock()
 	if isCurrent {

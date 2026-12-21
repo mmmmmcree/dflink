@@ -138,9 +138,9 @@ func (c *linuxCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos flo
 	c.mu.Lock()
 	devs := append([]*os.File(nil), c.devs...)
 	if !active {
-		c.cooldownEnd.Store(time.Now().UnixMilli() + 180)
+		c.cooldownEnd.Store(time.Now().UnixMilli() + 300)
 		if warpEdge != EdgeNone {
-			c.vx, c.vy = c.bounds.EdgeEntryPoint(warpEdge, normPos, 6)
+			c.vx, c.vy = c.bounds.EdgeEntryPoint(warpEdge, normPos, 16)
 		}
 	} else {
 		c.lCtrlDown, c.rCtrlDown = false, false
