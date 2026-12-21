@@ -58,6 +58,7 @@ type StatusSnapshot struct {
 	ScreenHeight    int                    `json:"screen_height"`
 	CoordScale      float64                `json:"coord_scale,omitempty"`
 	InputReady      bool                   `json:"input_ready"`
+	Elevated        *bool                  `json:"elevated,omitempty"`
 	InputError      string                 `json:"input_error,omitempty"`
 	MasterConnected bool                   `json:"master_connected"`
 	ConnectedMaster string                 `json:"connected_master,omitempty"`
@@ -335,6 +336,14 @@ func (a *Agent) Close() {
 	})
 }
 
+func (a *Agent) injectorElevated() *bool {
+	if ep, ok := a.injector.(kvm.ElevationProvider); ok {
+		v := ep.IsElevated()
+		return &v
+	}
+	return nil
+}
+
 // Status returns a snapshot of the slave state.
 func (a *Agent) Status() StatusSnapshot {
 	b := a.injector.ScreenBounds()
@@ -342,6 +351,7 @@ func (a *Agent) Status() StatusSnapshot {
 	if dp, ok := a.injector.(kvm.DiagnosticsProvider); ok {
 		diagErr = dp.LastInputError()
 	}
+	elev := a.injectorElevated()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	inputErr := a.inputErr
@@ -366,6 +376,7 @@ func (a *Agent) Status() StatusSnapshot {
 		ScreenHeight:    b.H,
 		CoordScale:      a.injector.CoordScale(),
 		InputReady:      a.inputReady,
+		Elevated:        elev,
 		InputError:      inputErr,
 		MasterConnected: a.activeSess != nil && !a.activeSess.IsClosed(),
 		ConnectedMaster: a.activeMasterID,
@@ -412,6 +423,7 @@ func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 		if sess == nil || sess.IsClosed() {
 			return
 		}
+		a.logger.Printf("leave edge=%s pos=%.2f", edge, normPos)
 		_ = sess.SendLeave(proto.LeaveMsg{Edge: string(edge), Pos: normPos, Seq: seq})
 
 		if clipSync && a.clipSyncInFlight.CompareAndSwap(false, true) {
@@ -619,6 +631,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 
 	b := a.injector.ScreenBounds()
 	coordScale := a.injector.CoordScale()
+	elev := a.injectorElevated()
 	ack := proto.HelloAckMsg{
 		OK:           true,
 		Version:      proto.ProtocolVersion,
@@ -631,6 +644,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		ScreenHeight: b.H,
 		CoordScale:   coordScale,
 		InputReady:   a.isInputReady(),
+		Elevated:     elev,
 	}
 	if resetErr != nil {
 		ack.ErrorMessage = resetErr.Error()
@@ -644,6 +658,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			a.mu.Lock()
 			a.activeEnterSeq = msg.Seq
 			a.mu.Unlock()
+			a.logger.Printf("enter edge=%s pos=%.2f leave=%v", msg.Edge, msg.Pos, msg.LeaveEdges)
 			leaveEdges := parseLeaveEdges(msg.LeaveEdges, msg.ReturnEdge)
 			p := kvm.EnterParams{
 				EntryEdge:    kvm.ParseEdge(msg.Edge),
@@ -743,7 +758,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		diagDone := make(chan struct{})
 		if dp, ok := a.injector.(kvm.DiagnosticsProvider); ok {
 			go func() {
-				ticker := time.NewTicker(1 * time.Second)
+				ticker := time.NewTicker(500 * time.Millisecond)
 				defer ticker.Stop()
 				lastErr := ""
 				for {
@@ -758,11 +773,15 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 							continue
 						}
 						lastErr = curErr
+						if curErr != "" {
+							a.logger.Printf("input error: %s", curErr)
+						}
 						curB := a.injector.ScreenBounds()
 						_ = sess.SendStatus(proto.StatusMsg{
 							InputReady:   a.isInputReady(),
 							ScreenWidth:  curB.W,
 							ScreenHeight: curB.H,
+							Elevated:     elev,
 							LastError:    curErr,
 						})
 					}

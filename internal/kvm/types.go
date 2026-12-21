@@ -489,3 +489,9 @@ type Clipboard interface {
 type DiagnosticsProvider interface {
 	LastInputError() string
 }
+
+// ElevationProvider is optionally implemented by Injectors/Capturers to report
+// whether the daemon is running with elevated/Administrator privileges.
+type ElevationProvider interface {
+	IsElevated() bool
+}

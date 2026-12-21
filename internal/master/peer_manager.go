@@ -46,6 +46,7 @@ type PeerStatus struct {
 	ScreenWidth    int     `json:"screen_width,omitempty"`
 	ScreenHeight   int     `json:"screen_height,omitempty"`
 	InputReady     bool    `json:"input_ready"`
+	Elevated       *bool   `json:"elevated,omitempty"`
 	RecoveryTier   string  `json:"recovery_tier,omitempty"`
 	LastError      string  `json:"last_error,omitempty"`
 	LastSeen       string  `json:"last_seen,omitempty"`
@@ -73,6 +74,7 @@ type peerController struct {
 	screenH       int
 	coordScale    float64
 	inputReady    bool
+	elevated      *bool
 	sess          *tunnel.Session
 	manualPause   atomic.Bool
 
@@ -263,6 +265,7 @@ func (pc *peerController) status() PeerStatus {
 		ScreenWidth:    pc.screenW,
 		ScreenHeight:   pc.screenH,
 		InputReady:     pc.inputReady,
+		Elevated:       pc.elevated,
 		RecoveryTier:   pc.recoveryTier,
 		LastError:      pc.lastError,
 		LastSeen:       peer.LastSeen,
@@ -516,6 +519,10 @@ func (pc *peerController) attachHandshakedConn(
 		OnStatus: func(st proto.StatusMsg) {
 			pc.mu.Lock()
 			pc.inputReady = st.InputReady
+			if st.Elevated != nil {
+				v := *st.Elevated
+				pc.elevated = &v
+			}
 			if st.ScreenWidth > 0 {
 				pc.screenW = st.ScreenWidth
 			}
@@ -554,6 +561,12 @@ func (pc *peerController) attachHandshakedConn(
 		pc.coordScale = 1.0
 	}
 	pc.inputReady = ack.InputReady
+	if ack.Elevated != nil {
+		v := *ack.Elevated
+		pc.elevated = &v
+	} else {
+		pc.elevated = nil
+	}
 	pc.lastError = ack.ErrorMessage
 	pc.mu.Unlock()
 

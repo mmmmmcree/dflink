@@ -42,24 +42,32 @@ type winInjector struct {
 	stuckPush       float64
 	stuckStartMs    int64
 	lastInputErr    string
+	selfElevated    bool
+	lastUIPICheckMs int64
+	cachedUIPIBlock bool
+	noMoveCount     int
+	noMoveStartMs   int64
 	pressedKeys     map[uint16]struct{}
 	pressedButtons  map[uint8]struct{}
 
-	getCursorPos func() (int, int, bool)
-	setCursorPos func(x, y int)
-	sendInputs   func(inputs []winInput) uint32
-	getBounds    func() Rect
-	coordScaleFn func() float64
-	nowMs        func() int64
+	getCursorPos  func() (int, int, bool)
+	setCursorPos  func(x, y int) bool
+	sendInputs    func(inputs []winInput) uint32
+	getBounds     func() Rect
+	coordScaleFn  func() float64
+	isUIPIBlocked func() bool
+	nowMs         func() int64
 }
 
 // NewInjector returns the native Windows SendInput Injector (zero CGO).
 func NewInjector(cfgW, cfgH int) Injector {
+	elev := winIsCurrentProcessElevated()
 	in := &winInjector{
 		cfgW:           cfgW,
 		cfgH:           cfgH,
 		mouseScale:     1.0,
 		scrollScale:    1.0,
+		selfElevated:   elev,
 		pressedKeys:    make(map[uint16]struct{}),
 		pressedButtons: make(map[uint8]struct{}),
 		getCursorPos:   winGetCursorPos,
@@ -67,6 +75,7 @@ func NewInjector(cfgW, cfgH int) Injector {
 		sendInputs:     winSendInputs,
 		getBounds:      GetVirtualScreenRect,
 		coordScaleFn:   GetCoordScale,
+		isUIPIBlocked:  func() bool { return winIsForegroundBlockedByUIPI(elev) },
 		nowMs:          func() int64 { return time.Now().UnixMilli() },
 	}
 	in.bounds = in.effectiveBounds()
@@ -95,7 +104,27 @@ func (in *winInjector) LastInputError() string {
 	return in.lastInputErr
 }
 
-const winSendInputBlockedMsg = "Windows blocked SendInput (UIPI elevated foreground window, lock screen, or non-interactive desktop); run slave service as Administrator or focus a normal window"
+func (in *winInjector) IsElevated() bool {
+	return in.selfElevated
+}
+
+func (in *winInjector) checkUIPIBlockedLocked(now int64, force bool) bool {
+	if in.isUIPIBlocked == nil {
+		return false
+	}
+	if !force && in.lastUIPICheckMs != 0 && now-in.lastUIPICheckMs < 150 {
+		return in.cachedUIPIBlock
+	}
+	blocked := in.isUIPIBlocked()
+	in.cachedUIPIBlock = blocked
+	in.lastUIPICheckMs = now
+	return blocked
+}
+
+const (
+	winSendInputBlockedMsg = "Windows UIPI blocked input (elevated foreground window while slave runs without Administrator privileges, or lock screen); run 'dflink slave service install' as Administrator or focus a normal window"
+	winCursorNoMoveMsg     = "Slave cursor did not move after SendInput (possible UIPI elevated window, ClipCursor lock, or non-interactive session)"
+)
 
 func virtualToWinAbs(x, y int, b Rect) (int32, int32) {
 	w := maxInt(b.W-1, 1)
@@ -169,9 +198,26 @@ func (in *winInjector) Enter(p EnterParams) error {
 	in.stuckPush = 0
 	in.stuckStartMs = 0
 	in.lastCursorValid = false
+	in.noMoveCount = 0
+	in.noMoveStartMs = 0
 	setPos := in.setCursorPos
+	sendFn := in.sendInputs
+	absX, absY := virtualToWinAbs(x, y, b)
 	in.mu.Unlock()
-	setPos(x, y)
+	ok := setPos(x, y)
+	sent := sendFn([]winInput{makeMouseInput(winMouseInput{
+		DX:      absX,
+		DY:      absY,
+		DwFlags: mouseEventFMove | mouseEventFAbsolute | mouseEventFVirtualDesk,
+	})})
+	in.mu.Lock()
+	uipi := in.checkUIPIBlockedLocked(now, true)
+	if !ok || sent == 0 || uipi {
+		in.lastInputErr = winSendInputBlockedMsg
+	} else {
+		in.lastInputErr = ""
+	}
+	in.mu.Unlock()
 	return nil
 }
 
@@ -231,6 +277,18 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		nx := in.vx + sdx
 		ny := in.vy + sdy
 		outEdge, outMag = BestOutwardEdge(in.leaveMask, sdx, sdy)
+
+		if ok && in.lastCursorValid {
+			if cx != in.lastCX || cy != in.lastCY {
+				in.noMoveCount = 0
+				in.noMoveStartMs = 0
+			} else if len(in.pressedButtons) == 0 && (math.Abs(in.vx-float64(cx)) >= 25 || math.Abs(in.vy-float64(cy)) >= 25) {
+				in.noMoveCount++
+				if in.noMoveStartMs == 0 {
+					in.noMoveStartMs = now
+				}
+			}
+		}
 
 		if in.leaveMask != 0 && now >= in.cooldownEndMs {
 			if !ok {
@@ -301,9 +359,11 @@ func (in *winInjector) Inject(ev InputEvent) error {
 							}
 						}
 					}
-					in.lastCX, in.lastCY, in.lastCursorValid = cx, cy, true
 				}
 			}
+		}
+		if ok {
+			in.lastCX, in.lastCY, in.lastCursorValid = cx, cy, true
 		}
 
 		if !fireLeave {
@@ -323,9 +383,11 @@ func (in *winInjector) Inject(ev InputEvent) error {
 			DY:      absY,
 			DwFlags: mouseEventFMove | mouseEventFAbsolute | mouseEventFVirtualDesk,
 		})})
-		if sent == 0 {
+		in.mu.Lock()
+		uipi := in.checkUIPIBlockedLocked(now, sent == 0 || in.noMoveCount >= 3)
+		blocked := sent == 0 || uipi
+		if blocked {
 			// SendInput blocked (UIPI / Secure Desktop): accumulate outward push to allow escape.
-			in.mu.Lock()
 			in.lastInputErr = winSendInputBlockedMsg
 			if in.leaveMask != 0 && now >= in.cooldownEndMs && outEdge != EdgeNone && outMag > 0 {
 				if in.stuckEdge != outEdge {
@@ -348,14 +410,14 @@ func (in *winInjector) Inject(ev InputEvent) error {
 					in.cooldownEndMs = now + winLeaveRetryCooldownMs
 				}
 			}
-			in.mu.Unlock()
-			if fireLeave {
-				onLeave(retEdge, leavePos)
-			}
-		} else {
-			in.mu.Lock()
+		} else if in.noMoveCount >= 5 && now-in.noMoveStartMs >= 250 {
+			in.lastInputErr = winCursorNoMoveMsg
+		} else if in.noMoveCount == 0 && ok {
 			in.lastInputErr = ""
-			in.mu.Unlock()
+		}
+		in.mu.Unlock()
+		if fireLeave {
+			onLeave(retEdge, leavePos)
 		}
 
 	case InputMouseMoveAbs:
@@ -384,9 +446,10 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		if mi.DwFlags != 0 {
 			sent := sendFn([]winInput{makeMouseInput(mi)})
 			in.mu.Lock()
-			if sent == 0 {
+			uipi := in.checkUIPIBlockedLocked(in.nowMs(), sent == 0)
+			if sent == 0 || uipi {
 				in.lastInputErr = winSendInputBlockedMsg
-			} else {
+			} else if in.noMoveCount < 5 {
 				in.lastInputErr = ""
 			}
 			in.mu.Unlock()
@@ -427,9 +490,10 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		if len(inputs) > 0 {
 			sent := sendFn(inputs)
 			in.mu.Lock()
-			if sent == 0 {
+			uipi := in.checkUIPIBlockedLocked(in.nowMs(), sent == 0)
+			if sent == 0 || uipi {
 				in.lastInputErr = winSendInputBlockedMsg
-			} else {
+			} else if in.noMoveCount < 5 {
 				in.lastInputErr = ""
 			}
 			in.mu.Unlock()
@@ -445,15 +509,15 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		}
 		sendFn := in.sendInputs
 		in.mu.Unlock()
-		if sendWinKeyWith(sendFn, code, ev.Down) == 0 {
-			in.mu.Lock()
+		sent := sendWinKeyWith(sendFn, code, ev.Down)
+		in.mu.Lock()
+		uipi := in.checkUIPIBlockedLocked(in.nowMs(), sent == 0)
+		if sent == 0 || uipi {
 			in.lastInputErr = winSendInputBlockedMsg
-			in.mu.Unlock()
-		} else {
-			in.mu.Lock()
+		} else if in.noMoveCount < 5 {
 			in.lastInputErr = ""
-			in.mu.Unlock()
 		}
+		in.mu.Unlock()
 	}
 	return nil
 }

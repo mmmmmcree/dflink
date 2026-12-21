@@ -387,7 +387,9 @@ func cmdMaster(args []string) error {
 			}
 		}
 		priority.Boost()
-		d, err := master.New(master.Options{ConfigDir: dir, Headless: *headless})
+		logger, closeLog := openDaemonLogger(dir, "master")
+		defer closeLog()
+		d, err := master.New(master.Options{ConfigDir: dir, Headless: *headless, Logger: logger})
 		if err != nil {
 			return err
 		}
@@ -435,7 +437,9 @@ func cmdSlave(args []string) error {
 			}
 		}
 		priority.Boost()
-		a, err := slave.New(slave.Options{ConfigDir: dir})
+		logger, closeLog := openDaemonLogger(dir, "slave")
+		defer closeLog()
+		a, err := slave.New(slave.Options{ConfigDir: dir, Logger: logger})
 		if err != nil {
 			return err
 		}
@@ -568,7 +572,11 @@ func cmdSlave(args []string) error {
 			return printJSON(st)
 		}
 		fmt.Printf("Slave: %s (%s) os=%s ver=%s screen=%dx%d\n", st.Name, st.NodeID, st.OS, st.Version, st.ScreenWidth, st.ScreenHeight)
-		fmt.Printf("Control port: %d | Discovery port: %d | Input ready: %v\n", st.ControlPort, st.DiscoveryPort, st.InputReady)
+		elevStr := ""
+		if st.Elevated != nil {
+			elevStr = fmt.Sprintf(" | Admin: %v", *st.Elevated)
+		}
+		fmt.Printf("Control port: %d | Discovery port: %d | Input ready: %v%s\n", st.ControlPort, st.DiscoveryPort, st.InputReady, elevStr)
 		if st.InputError != "" {
 			fmt.Printf("Input error: %s\n", st.InputError)
 		}
@@ -727,7 +735,11 @@ func cmdStatus(args []string) error {
 	if *jsonOut {
 		return printJSON(st)
 	}
-	fmt.Printf("Master: %s (%s) | ver=%s | focus=%s | capture_ready=%v\n", st.Name, st.NodeID, st.Version, st.ActiveFocus, st.CaptureReady)
+	masterAdmin := ""
+	if st.Elevated != nil {
+		masterAdmin = fmt.Sprintf(" admin=%v", *st.Elevated)
+	}
+	fmt.Printf("Master: %s (%s) | ver=%s | focus=%s | capture_ready=%v%s\n", st.Name, st.NodeID, st.Version, st.ActiveFocus, st.CaptureReady, masterAdmin)
 	if st.CaptureError != "" {
 		fmt.Printf("  capture_error: %s\n", st.CaptureError)
 	}
@@ -740,9 +752,13 @@ func cmdStatus(args []string) error {
 		if ver == "" {
 			ver = "unknown"
 		}
-		fmt.Printf("  - %-14s os=%-7s ver=%-16s pos=%-7s state=%-12s addr=%-21s screen=%dx%d scale=%.2fx rtt=%dms input=%v tier=%s\n",
+		peerAdmin := ""
+		if p.Elevated != nil {
+			peerAdmin = fmt.Sprintf(" admin=%v", *p.Elevated)
+		}
+		fmt.Printf("  - %-14s os=%-7s ver=%-16s pos=%-7s state=%-12s addr=%-21s screen=%dx%d scale=%.2fx rtt=%dms input=%v%s tier=%s\n",
 			p.Name, p.OS, ver, p.Position, p.State, fmt.Sprintf("%s:%d", p.LastIP, p.ControlPort),
-			p.ScreenWidth, p.ScreenHeight, p.EffectiveScale, p.RTTMs, p.InputReady, p.RecoveryTier)
+			p.ScreenWidth, p.ScreenHeight, p.EffectiveScale, p.RTTMs, p.InputReady, peerAdmin, p.RecoveryTier)
 		if p.LastError != "" {
 			fmt.Printf("      last_error: %s\n", p.LastError)
 		}

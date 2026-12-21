@@ -46,6 +46,7 @@ type StatusSnapshot struct {
 	Fingerprint  string       `json:"fingerprint"`
 	ActiveFocus  string       `json:"active_focus"` // "local" or peer name
 	CaptureReady bool         `json:"capture_ready"`
+	Elevated     *bool        `json:"elevated,omitempty"`
 	CaptureError string       `json:"capture_error,omitempty"`
 	CoordScale   float64      `json:"coord_scale,omitempty"`
 	Peers        []PeerStatus `json:"peers"`
@@ -245,6 +246,13 @@ func (d *Daemon) Status() StatusSnapshot {
 			focusLabel = activeID
 		}
 	}
+	var elevated *bool
+	if d.router != nil && d.router.capturer != nil {
+		if ep, ok := d.router.capturer.(kvm.ElevationProvider); ok {
+			v := ep.IsElevated()
+			elevated = &v
+		}
+	}
 	return StatusSnapshot{
 		NodeID:       d.id.NodeID,
 		Name:         name,
@@ -252,6 +260,7 @@ func (d *Daemon) Status() StatusSnapshot {
 		Fingerprint:  d.id.Fingerprint,
 		ActiveFocus:  focusLabel,
 		CaptureReady: capReady,
+		Elevated:     elevated,
 		CaptureError: capErr,
 		CoordScale:   d.masterCoordScale(),
 		Peers:        pStatuses,

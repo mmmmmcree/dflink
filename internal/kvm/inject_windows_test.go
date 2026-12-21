@@ -17,10 +17,11 @@ func newFakeWinInjector(bounds Rect, startMs int64, getPos func() (int, int, boo
 		pressedKeys:    make(map[uint16]struct{}),
 		pressedButtons: make(map[uint8]struct{}),
 		getCursorPos:   getPos,
-		setCursorPos:   func(int, int) {},
+		setCursorPos:   func(int, int) bool { return true },
 		sendInputs:     sendFn,
 		getBounds:      func() Rect { return bounds },
 		coordScaleFn:   func() float64 { return 1.0 },
+		isUIPIBlocked:  func() bool { return false },
 		nowMs:          func() int64 { return now },
 	}
 	in.bounds = bounds
@@ -308,5 +309,69 @@ func TestWinInjectorScrollScaleAndInvert(t *testing.T) {
 	_ = in.Inject(InputEvent{Type: InputMouseWheel, DY: 120})
 	if gotDelta != -180 {
 		t.Fatalf("expected scaled+inverted scroll delta -180, got %d", gotDelta)
+	}
+}
+
+func TestWinInjectorDetectsSilentUIPIEvenWhenSendInputReturns1(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	in, now := newFakeWinInjector(bounds, 1000,
+		func() (int, int, bool) { return 400, 500, true },
+		func([]winInput) uint32 { return 1 },
+	)
+	in.isUIPIBlocked = func() bool { return true }
+
+	var leaves int
+	_ = in.Start(context.Background(), func(edge Edge, _ float64) {
+		if edge == EdgeLeft {
+			leaves++
+		}
+	})
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	if got := in.LastInputError(); got == "" {
+		t.Fatalf("expected LastInputError set immediately on Enter when UIPI blocks foreground")
+	}
+
+	in.mu.Lock()
+	in.vx, in.vy = 400, 500
+	in.mu.Unlock()
+	*now += winReturnCooldownMs
+
+	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -30, DY: 0})
+	if got := in.LastInputError(); got == "" {
+		t.Fatalf("expected LastInputError set during silent UIPI drop")
+	}
+	if leaves != 0 {
+		t.Fatalf("expected no leave before 40px outward push, got %d", leaves)
+	}
+	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: -15, DY: 0})
+	if leaves != 1 {
+		t.Fatalf("expected fast escape on 40px outward push under silent UIPI, got %d", leaves)
+	}
+}
+
+func TestWinInjectorDetectsFrozenCursorDiagnostic(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	in, now := newFakeWinInjector(bounds, 1000,
+		func() (int, int, bool) { return 100, 100, true },
+		func([]winInput) uint32 { return 1 },
+	)
+	var leaves int
+	_ = in.Start(context.Background(), func(Edge, float64) { leaves++ })
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	in.mu.Lock()
+	in.vx, in.vy = 100, 100
+	in.mu.Unlock()
+	*now += winReturnCooldownMs
+
+	// Push rightward (away from EdgeLeft) so stuck-wall leave does not apply.
+	for i := 0; i < 9; i++ {
+		*now += 60
+		_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: 20, DY: 0})
+	}
+	if got := in.LastInputError(); got != winCursorNoMoveMsg {
+		t.Fatalf("expected frozen cursor diagnostic %q, got %q", winCursorNoMoveMsg, got)
+	}
+	if leaves != 0 {
+		t.Fatalf("expected no false leave for diagnostic-only frozen cursor, got %d", leaves)
 	}
 }

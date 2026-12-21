@@ -191,19 +191,49 @@ func IsInstalled(role string) bool {
 	return err == nil
 }
 
+func upgradeTaskRunLevelIfLimited(name string) {
+	ps := fmt.Sprintf(`
+$t = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue
+if ($t -and $t.Principal.RunLevel -ne 'Highest') {
+	$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+	$p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+	Set-ScheduledTask -TaskName %s -Principal $p | Out-Null
+}
+`, psQuote(name), psQuote(name))
+	_ = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps).Run()
+}
+
+func isTaskRunLevelLimited(name string) bool {
+	ps := fmt.Sprintf(`
+$t = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue
+if ($t -and $t.Principal.RunLevel -ne 'Highest') { 'limited' }
+`, psQuote(name))
+	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps).Output()
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(out)), "limited")
+}
+
 // RestartIfInstalled gracefully shuts down a running daemon via IPC, stops any leftover
-// detached process, and restarts its Scheduled Task.
+// detached process, upgrades RunLevel to Highest when run as Administrator, and restarts its Scheduled Task.
 func RestartIfInstalled(role string, configDir string) (bool, error) {
 	r, err := validateRole(role)
 	if err != nil {
 		return false, err
 	}
+	name := taskName(r)
 	if !IsInstalled(r) {
 		return false, nil
 	}
 	stopRunningDaemon(r, configDir)
-	if out, err := exec.Command("schtasks", "/Run", "/TN", taskName(r)).CombinedOutput(); err != nil {
-		return false, fmt.Errorf("start scheduled task %s failed: %w\n%s", taskName(r), err, strings.TrimSpace(string(out)))
+	if isAdmin() {
+		upgradeTaskRunLevelIfLimited(name)
+	} else if r == "slave" && isTaskRunLevelLimited(name) {
+		fmt.Println("NOTE: dflink-slave is running without Administrator privileges; if Slave ignores input over elevated windows, re-run 'dflink slave service install' as Administrator.")
+	}
+	if out, err := exec.Command("schtasks", "/Run", "/TN", name).CombinedOutput(); err != nil {
+		return false, fmt.Errorf("start scheduled task %s failed: %w\n%s", name, err, strings.TrimSpace(string(out)))
 	}
 	return true, nil
 }

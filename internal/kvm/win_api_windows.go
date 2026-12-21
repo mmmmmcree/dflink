@@ -12,6 +12,7 @@ var (
 	modUser32   = syscall.NewLazyDLL("user32.dll")
 	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
 	modGdi32    = syscall.NewLazyDLL("gdi32.dll")
+	modAdvapi32 = syscall.NewLazyDLL("advapi32.dll")
 
 	procSetProcessDpiAwarenessContext = modUser32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware            = modUser32.NewProc("SetProcessDPIAware")
@@ -37,6 +38,9 @@ var (
 	procRegisterRawInputDevices       = modUser32.NewProc("RegisterRawInputDevices")
 	procGetRawInputData               = modUser32.NewProc("GetRawInputData")
 	procGetClipCursor                 = modUser32.NewProc("GetClipCursor")
+	procClipCursor                    = modUser32.NewProc("ClipCursor")
+	procGetForegroundWindow           = modUser32.NewProc("GetForegroundWindow")
+	procGetWindowThreadProcessId      = modUser32.NewProc("GetWindowThreadProcessId")
 	procSystemParametersInfoW         = modUser32.NewProc("SystemParametersInfoW")
 	procOpenClipboard                 = modUser32.NewProc("OpenClipboard")
 	procCloseClipboard                = modUser32.NewProc("CloseClipboard")
@@ -45,6 +49,9 @@ var (
 	procSetClipboardData              = modUser32.NewProc("SetClipboardData")
 
 	procGetCurrentThreadId = modKernel32.NewProc("GetCurrentThreadId")
+	procGetCurrentProcess  = modKernel32.NewProc("GetCurrentProcess")
+	procOpenProcess        = modKernel32.NewProc("OpenProcess")
+	procCloseHandle        = modKernel32.NewProc("CloseHandle")
 	procGetModuleHandleW   = modKernel32.NewProc("GetModuleHandleW")
 	procGlobalAlloc        = modKernel32.NewProc("GlobalAlloc")
 	procGlobalLock         = modKernel32.NewProc("GlobalLock")
@@ -52,6 +59,9 @@ var (
 	procGlobalFree         = modKernel32.NewProc("GlobalFree")
 	procGlobalSize         = modKernel32.NewProc("GlobalSize")
 	procRtlMoveMemory      = modKernel32.NewProc("RtlMoveMemory")
+
+	procOpenProcessToken    = modAdvapi32.NewProc("OpenProcessToken")
+	procGetTokenInformation = modAdvapi32.NewProc("GetTokenInformation")
 
 	procGetDeviceCaps = modGdi32.NewProc("GetDeviceCaps")
 
@@ -136,6 +146,11 @@ const (
 	hidUsageGenericMouse = 0x02
 	mouseMoveAbsolute    = 0x01
 	spiGetMouseSpeed     = 0x0070
+
+	tokenQuery              = 0x0008
+	tokenElevationClass     = 20
+	processQueryLimitedInfo = 0x1000
+	errAccessDenied         = syscall.Errno(5)
 )
 
 type winRect struct {
@@ -261,8 +276,69 @@ func winGetCursorPos() (int, int, bool) {
 	return int(pt.X), int(pt.Y), r != 0
 }
 
-func winSetCursorPos(x, y int) {
-	_, _, _ = procSetCursorPos.Call(uintptr(int32(x)), uintptr(int32(y)))
+func winSetCursorPos(x, y int) bool {
+	r, _, _ := procSetCursorPos.Call(uintptr(int32(x)), uintptr(int32(y)))
+	return r != 0
+}
+
+func winClearClipCursor() {
+	_, _, _ = procClipCursor.Call(0)
+}
+
+func winIsCurrentProcessElevated() bool {
+	proc, _, _ := procGetCurrentProcess.Call()
+	var tok uintptr
+	r, _, _ := procOpenProcessToken.Call(proc, tokenQuery, uintptr(unsafe.Pointer(&tok)))
+	if r == 0 || tok == 0 {
+		return false
+	}
+	defer func() { _, _, _ = procCloseHandle.Call(tok) }()
+	var elev uint32
+	var retLen uint32
+	r, _, _ = procGetTokenInformation.Call(
+		tok,
+		tokenElevationClass,
+		uintptr(unsafe.Pointer(&elev)),
+		4,
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	return r != 0 && elev != 0
+}
+
+func winIsForegroundBlockedByUIPI(selfElevated bool) bool {
+	if selfElevated {
+		return false
+	}
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	if hwnd == 0 {
+		return false
+	}
+	var pid uint32
+	_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return false
+	}
+	hProc, _, err := procOpenProcess.Call(processQueryLimitedInfo, 0, uintptr(pid))
+	if hProc == 0 {
+		return err == errAccessDenied
+	}
+	defer func() { _, _, _ = procCloseHandle.Call(hProc) }()
+	var hTok uintptr
+	r, _, err := procOpenProcessToken.Call(hProc, tokenQuery, uintptr(unsafe.Pointer(&hTok)))
+	if r == 0 || hTok == 0 {
+		return err == errAccessDenied
+	}
+	defer func() { _, _, _ = procCloseHandle.Call(hTok) }()
+	var elev uint32
+	var retLen uint32
+	r, _, _ = procGetTokenInformation.Call(
+		hTok,
+		tokenElevationClass,
+		uintptr(unsafe.Pointer(&elev)),
+		4,
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	return r != 0 && elev != 0
 }
 
 func winSendInputs(inputs []winInput) uint32 {

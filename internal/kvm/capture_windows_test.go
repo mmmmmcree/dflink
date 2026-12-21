@@ -121,3 +121,36 @@ func TestWinCapturerBlocksSpuriousEdgeHitUnderClipCursorOrSyntheticWarp(t *testi
 		t.Fatalf("expected EdgeLeft on real unclipped raw push, got %+v", evs)
 	}
 }
+
+func TestWinCapturerFallsBackToHookWhenRemoteRawInputStops(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	c, _ := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
+	c.rawInputActive.Store(true)
+	c.rawSeenRel.Store(true)
+	c.remoteActive.Store(true)
+	c.anchorX = 1920
+	c.anchorY = 1080
+	c.rawRemoteCount.Store(0)
+
+	// First 2 hook moves wait in grace period for WM_INPUT.
+	c.handleRemoteHookMouseMove(1910, 1080)
+	c.handleRemoteHookMouseMove(1910, 1080)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected 2-event grace period before hook fallback, got %+v", evs)
+	}
+
+	// 3rd hook move falls back and emits DX=-10.
+	c.handleRemoteHookMouseMove(1910, 1080)
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Kind != CaptureInput || evs[0].Input.Type != InputMouseMoveRel || evs[0].Input.DX != -10 || evs[0].Input.DY != 0 {
+		t.Fatalf("expected fallback DX=-10 on 3rd move without WM_INPUT, got %+v", evs)
+	}
+
+	// Once WM_INPUT delivers a delta in remote mode, hook must NOT double-emit.
+	c.handleRawMouseDelta(-5, 0)
+	_ = drainCaptureEvents(c.evCh)
+	c.handleRemoteHookMouseMove(1900, 1080)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected no double-emit once WM_INPUT is active in remote mode, got %+v", evs)
+	}
+}

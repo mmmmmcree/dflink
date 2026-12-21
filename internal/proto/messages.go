@@ -27,6 +27,7 @@ type HelloAckMsg struct {
 	ScreenHeight int     `json:"screen_height"`
 	CoordScale   float64 `json:"coord_scale,omitempty"`
 	InputReady   bool    `json:"input_ready"`
+	Elevated     *bool   `json:"elevated,omitempty"`
 	ErrorMessage string  `json:"error,omitempty"`
 }
 
@@ -79,6 +80,7 @@ type StatusMsg struct {
 	InputReady   bool   `json:"input_ready"`
 	ScreenWidth  int    `json:"screen_width,omitempty"`
 	ScreenHeight int    `json:"screen_height,omitempty"`
+	Elevated     *bool  `json:"elevated,omitempty"`
 	LastError    string `json:"last_error,omitempty"`
 }
 
