@@ -24,7 +24,7 @@ jobs:
             os: ubuntu-latest
             targets: "linux/amd64 linux/arm64"
           - name: macos
-            os: macos-14
+            os: macos-latest
             targets: "darwin/arm64 darwin/amd64"
 
     steps:
@@ -34,7 +34,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: 'stable'
 
       - name: Run go vet
         run: go vet ./...
