@@ -30,6 +30,14 @@ var (
 	procSetCursorPos                  = modUser32.NewProc("SetCursorPos")
 	procSendInput                     = modUser32.NewProc("SendInput")
 	procGetAsyncKeyState              = modUser32.NewProc("GetAsyncKeyState")
+	procRegisterClassExW              = modUser32.NewProc("RegisterClassExW")
+	procCreateWindowExW               = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow                 = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW                = modUser32.NewProc("DefWindowProcW")
+	procRegisterRawInputDevices       = modUser32.NewProc("RegisterRawInputDevices")
+	procGetRawInputData               = modUser32.NewProc("GetRawInputData")
+	procGetClipCursor                 = modUser32.NewProc("GetClipCursor")
+	procSystemParametersInfoW         = modUser32.NewProc("SystemParametersInfoW")
 	procOpenClipboard                 = modUser32.NewProc("OpenClipboard")
 	procCloseClipboard                = modUser32.NewProc("CloseClipboard")
 	procEmptyClipboard                = modUser32.NewProc("EmptyClipboard")
@@ -37,6 +45,7 @@ var (
 	procSetClipboardData              = modUser32.NewProc("SetClipboardData")
 
 	procGetCurrentThreadId = modKernel32.NewProc("GetCurrentThreadId")
+	procGetModuleHandleW   = modKernel32.NewProc("GetModuleHandleW")
 	procGlobalAlloc        = modKernel32.NewProc("GlobalAlloc")
 	procGlobalLock         = modKernel32.NewProc("GlobalLock")
 	procGlobalUnlock       = modKernel32.NewProc("GlobalUnlock")
@@ -61,6 +70,7 @@ const (
 	whMouseLL    = 14
 
 	wmQuit        = 0x0012
+	wmInput       = 0x00FF
 	wmKeyDown     = 0x0100
 	wmKeyUp       = 0x0101
 	wmSysKeyDown  = 0x0104
@@ -115,7 +125,70 @@ const (
 	gmemMoveable  = 0x0002
 
 	dpiAwarenessContextPerMonitorAwareV2 = ^uintptr(3)
+
+	hwndMessage = ^uintptr(2) // HWND_MESSAGE = (HWND)-3
+
+	ridInput             = 0x10000003
+	rimTypeMouse         = 0
+	ridevRemove          = 0x00000001
+	ridevInputSink       = 0x00000100
+	hidUsagePageGeneric  = 0x01
+	hidUsageGenericMouse = 0x02
+	mouseMoveAbsolute    = 0x01
+	spiGetMouseSpeed     = 0x0070
 )
+
+type winRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+type winWndClassExW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     uintptr
+	HIcon         uintptr
+	HCursor       uintptr
+	HbrBackground uintptr
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       uintptr
+}
+
+type winRawInputDevice struct {
+	UsagePage uint16
+	Usage     uint16
+	Flags     uint32
+	Target    uintptr
+}
+
+type winRawInputHeader struct {
+	Type   uint32
+	Size   uint32
+	Device uintptr
+	WParam uintptr
+}
+
+type winRawMouse struct {
+	Flags            uint16
+	_                uint16
+	ButtonFlags      uint16
+	ButtonData       uint16
+	RawButtons       uint32
+	LastX            int32
+	LastY            int32
+	ExtraInformation uint32
+}
+
+type winRawInputMouse struct {
+	Header winRawInputHeader
+	Mouse  winRawMouse
+}
 
 type winPoint struct {
 	X int32
@@ -207,6 +280,44 @@ func winSendInputs(inputs []winInput) uint32 {
 func winKeyIsDown(vk int) bool {
 	r, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
 	return (uint16(r) & 0x8000) != 0
+}
+
+func winGetClipCursor() (Rect, bool) {
+	var rc winRect
+	r, _, _ := procGetClipCursor.Call(uintptr(unsafe.Pointer(&rc)))
+	if r == 0 {
+		return Rect{}, false
+	}
+	return Rect{
+		X: int(rc.Left),
+		Y: int(rc.Top),
+		W: int(rc.Right - rc.Left),
+		H: int(rc.Bottom - rc.Top),
+	}, true
+}
+
+func winGetMouseSpeed() int {
+	var speed uint32 = 10
+	r, _, _ := procSystemParametersInfoW.Call(spiGetMouseSpeed, 0, uintptr(unsafe.Pointer(&speed)), 0)
+	if r == 0 || speed == 0 {
+		return 10
+	}
+	return int(speed)
+}
+
+func winMouseSpeedMultiplier(speed int) float64 {
+	switch {
+	case speed <= 1:
+		return 0.03125
+	case speed == 2:
+		return 0.0625
+	case speed >= 3 && speed <= 10:
+		return float64(speed-2) / 8.0
+	case speed >= 11 && speed <= 20:
+		return 1.0 + float64(speed-10)*0.25
+	default:
+		return 1.0
+	}
 }
 
 // GetCoordScale returns the system DPI scale factor relative to 96 DPI (e.g. 2.0 at 200% scaling).
