@@ -9,15 +9,25 @@ import (
 
 func newTestWinCapturer(bounds Rect, startMs int64, clipFn func() (Rect, bool)) (*winCapturer, *int64) {
 	now := startMs
+	cx, cy := bounds.Center()
 	c := &winCapturer{
-		evCh:          make(chan CaptureEvent, 64),
-		escapeCh:      make(chan struct{}, 1),
-		stopCh:        make(chan struct{}),
-		done:          make(chan struct{}),
-		getClipCursor: clipFn,
-		nowMs:         func() int64 { return now },
+		evCh:            make(chan CaptureEvent, 64),
+		escapeCh:        make(chan struct{}, 1),
+		stopCh:          make(chan struct{}),
+		done:            make(chan struct{}),
+		getClipCursor:   clipFn,
+		clearClipCursor: func() {},
+		getCursorPos:    func() (int, int, bool) { return cx, cy, true },
+		setCursorPos: func(x, y int) bool {
+			cx, cy = x, y
+			return true
+		},
+		getPrimaryRect: func() Rect { return bounds },
+		nowMs:          func() int64 { return now },
 	}
 	c.boundsPtr.Store(&bounds)
+	c.anchorX = int32(cx)
+	c.anchorY = int32(cy)
 	c.rawSpeedBits.Store(math.Float64bits(1.0))
 	return c, &now
 }
@@ -58,6 +68,7 @@ func TestWinCapturerRawInputDrivesRemoteMovesAndSubpixelSpeed(t *testing.T) {
 	c, now := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
 	c.rawInputActive.Store(true)
 	c.remoteActive.Store(true)
+	c.hookClipped.Store(true)
 	c.rawSpeedBits.Store(math.Float64bits(winMouseSpeedMultiplier(6))) // 0.5x
 
 	// Three 1px raw deltas accumulate to 1.5px -> should emit exactly one DX=1 event with 0.5 remainder carried.
@@ -122,35 +133,71 @@ func TestWinCapturerBlocksSpuriousEdgeHitUnderClipCursorOrSyntheticWarp(t *testi
 	}
 }
 
-func TestWinCapturerFallsBackToHookWhenRemoteRawInputStops(t *testing.T) {
+func TestWinCapturerUsesHookBallisticsWithoutRawDoubleEmit(t *testing.T) {
 	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	curX, curY := 1920, 1080
 	c, _ := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
+	c.getCursorPos = func() (int, int, bool) { return curX, curY, true }
 	c.rawInputActive.Store(true)
 	c.rawSeenRel.Store(true)
 	c.remoteActive.Store(true)
-	c.anchorX = 1920
-	c.anchorY = 1080
-	c.rawRemoteCount.Store(0)
 
-	// First 2 hook moves wait in grace period for WM_INPUT.
-	c.handleRemoteHookMouseMove(1910, 1080)
-	c.handleRemoteHookMouseMove(1910, 1080)
-	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
-		t.Fatalf("expected 2-event grace period before hook fallback, got %+v", evs)
-	}
-
-	// 3rd hook move falls back and emits DX=-10.
-	c.handleRemoteHookMouseMove(1910, 1080)
+	// Accelerated WH_MOUSE_LL delta (e.g. EPP 49px for 20 raw counts) must be emitted directly.
+	c.handleRemoteHookMouseMove(1969, 1080)
 	evs := drainCaptureEvents(c.evCh)
-	if len(evs) != 1 || evs[0].Kind != CaptureInput || evs[0].Input.Type != InputMouseMoveRel || evs[0].Input.DX != -10 || evs[0].Input.DY != 0 {
-		t.Fatalf("expected fallback DX=-10 on 3rd move without WM_INPUT, got %+v", evs)
+	if len(evs) != 1 || evs[0].Kind != CaptureInput || evs[0].Input.Type != InputMouseMoveRel || evs[0].Input.DX != 49 || evs[0].Input.DY != 0 {
+		t.Fatalf("expected hook delta DX=49, got %+v", evs)
 	}
 
-	// Once WM_INPUT delivers a delta in remote mode, hook must NOT double-emit.
-	c.handleRawMouseDelta(-5, 0)
-	_ = drainCaptureEvents(c.evCh)
-	c.handleRemoteHookMouseMove(1900, 1080)
+	// Raw Input must NOT emit or double-count while unclipped.
+	c.handleRawMouseDelta(20, 0)
 	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
-		t.Fatalf("expected no double-emit once WM_INPUT is active in remote mode, got %+v", evs)
+		t.Fatalf("expected no double-emit from WM_INPUT while hook is unclipped, got %+v", evs)
+	}
+
+	// External app warping cursor to (500,500) must not cause a jump: delta uses live GetCursorPos().
+	curX, curY = 500, 500
+	c.handleRemoteHookMouseMove(512, 503)
+	evs = drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Input.DX != 12 || evs[0].Input.DY != 3 {
+		t.Fatalf("expected jump-free delta DX=12 DY=3 from live cursor pos, got %+v", evs)
+	}
+}
+
+func TestWinCapturerFallsBackToRawInputWhenClippedInRemoteMode(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	clipped := Rect{X: 1920, Y: 1080, W: 1, H: 1}
+	curClip := clipped
+	c, _ := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return curClip, true })
+	c.rawInputActive.Store(true)
+	c.rawSeenRel.Store(true)
+	c.remoteActive.Store(true)
+
+	// Persistent tight ClipCursor causes hook dx==0,dy==0 -> flips hookClipped=true.
+	c.handleRemoteHookMouseMove(1920, 1080)
+	if !c.hookClipped.Load() {
+		t.Fatalf("expected hookClipped=true under persistent tight ClipCursor")
+	}
+
+	// Raw Input fallback seamlessly emits deltas while clipped.
+	c.handleRawMouseDelta(-15, 4)
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Input.DX != -15 || evs[0].Input.DY != 4 {
+		t.Fatalf("expected Raw Input fallback delta DX=-15 DY=4 while clipped, got %+v", evs)
+	}
+
+	// Once ClipCursor clears, hook clears hookClipped and resumes Windows-accelerated deltas without double-emit.
+	curClip = bounds
+	c.handleRemoteHookMouseMove(1938, 1080)
+	if c.hookClipped.Load() {
+		t.Fatalf("expected hookClipped=false after ClipCursor cleared")
+	}
+	evs = drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Input.DX != 18 || evs[0].Input.DY != 0 {
+		t.Fatalf("expected hook delta DX=18 after unclip, got %+v", evs)
+	}
+	c.handleRawMouseDelta(10, 0)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected no double-emit from WM_INPUT after unclip, got %+v", evs)
 	}
 }

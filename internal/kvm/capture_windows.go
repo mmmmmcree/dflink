@@ -39,27 +39,29 @@ type winCapturer struct {
 	anchorX        int32
 	anchorY        int32
 	remoteActive   atomic.Bool
-	rawInputActive  atomic.Bool
-	rawSeenRel      atomic.Bool
-	rawDirReset     atomic.Bool
-	rawRemoteCount  atomic.Int64
-	hookRemoteMoves atomic.Int64
-	rawSpeedBits    atomic.Uint64
-	cooldownEnd     atomic.Int64 // unix milliseconds
-	lastPosValid    atomic.Bool
-	lastX           int32   // hook-thread only
-	lastY           int32   // hook-thread only
-	rawLastMoveMs   int64   // hook-thread only
-	rawAccumX       int     // hook-thread only
-	rawAccumY       int     // hook-thread only
-	rawRemX         float64 // hook-thread only
-	rawRemY         float64 // hook-thread only
-	selfElevated    bool
-	stopped         atomic.Bool
-	stopOnce        sync.Once
+	rawInputActive atomic.Bool
+	rawSeenRel     atomic.Bool
+	rawDirReset    atomic.Bool
+	hookClipped    atomic.Bool
+	rawSpeedBits   atomic.Uint64
+	cooldownEnd    atomic.Int64 // unix milliseconds
+	lastPosValid   atomic.Bool
+	lastX          int32   // hook-thread only
+	lastY          int32   // hook-thread only
+	rawLastMoveMs  int64   // hook-thread only
+	rawAccumX      int     // hook-thread only
+	rawAccumY      int     // hook-thread only
+	rawRemX        float64 // hook-thread only
+	rawRemY        float64 // hook-thread only
+	selfElevated   bool
+	stopped        atomic.Bool
+	stopOnce       sync.Once
 
 	getClipCursor   func() (Rect, bool)
 	clearClipCursor func()
+	getCursorPos    func() (int, int, bool)
+	setCursorPos    func(x, y int) bool
+	getPrimaryRect  func() Rect
 	nowMs           func() int64
 
 	// Tracked Left/Right modifier state inside WH_KEYBOARD_LL (single hook thread).
@@ -83,6 +85,9 @@ func NewCapturer() Capturer {
 		selfElevated:    winIsCurrentProcessElevated(),
 		getClipCursor:   winGetClipCursor,
 		clearClipCursor: winClearClipCursor,
+		getCursorPos:    winGetCursorPos,
+		setCursorPos:    winSetCursorPos,
+		getPrimaryRect:  GetPrimaryMonitorRect,
 		nowMs:           func() int64 { return time.Now().UnixMilli() },
 	}
 	b := GetVirtualScreenRect()
@@ -333,10 +338,9 @@ func (c *winCapturer) handleRawMouseDelta(dx, dy int) {
 	c.rawAccumX += dx
 	c.rawAccumY += dy
 
-	if !c.remoteActive.Load() {
+	if !c.remoteActive.Load() || !c.hookClipped.Load() {
 		return
 	}
-	c.rawRemoteCount.Add(1)
 	mult := math.Float64frombits(c.rawSpeedBits.Load())
 	if mult <= 0 {
 		mult = 1.0
@@ -466,8 +470,7 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 	if active {
 		// Release any modifiers held locally (e.g., Ctrl+Alt during hotkey switch) before swallowing future KeyUps.
 		c.releaseLocalModifiers()
-		c.rawRemoteCount.Store(0)
-		c.hookRemoteMoves.Store(0)
+		c.hookClipped.Store(false)
 		if c.getClipCursor != nil {
 			if clip, ok := c.getClipCursor(); isCursorClippedByApp(clip, ok, b) && c.clearClipCursor != nil {
 				c.clearClipCursor()
@@ -475,11 +478,18 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 		}
 		// Anchor at center of primary monitor (never an off-monitor gap in asymmetric multi-monitor layouts).
 		pm := GetPrimaryMonitorRect()
+		if c.getPrimaryRect != nil {
+			pm = c.getPrimaryRect()
+		}
 		ax, ay := pm.Center()
-		_ = winSetCursorPos(ax, ay)
+		if c.setCursorPos != nil {
+			_ = c.setCursorPos(ax, ay)
+		}
 		// Verify actual cursor position (handles UIPI / ClipCursor clamps cleanly).
-		if gx, gy, ok := winGetCursorPos(); ok {
-			ax, ay = gx, gy
+		if c.getCursorPos != nil {
+			if gx, gy, ok := c.getCursorPos(); ok {
+				ax, ay = gx, gy
+			}
 		}
 		atomic.StoreInt32(&c.anchorX, int32(ax))
 		atomic.StoreInt32(&c.anchorY, int32(ay))
@@ -488,6 +498,7 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 		c.remoteActive.Store(true)
 	} else {
 		c.remoteActive.Store(false)
+		c.hookClipped.Store(false)
 		c.lastPosValid.Store(false)
 		c.rawDirReset.Store(true)
 		c.cooldownEnd.Store(time.Now().UnixMilli() + winReturnCooldownMs)
@@ -545,22 +556,70 @@ func (c *winCapturer) emit(ev CaptureEvent) {
 }
 
 func (c *winCapturer) handleRemoteHookMouseMove(ptX, ptY int32) {
-	ax := atomic.LoadInt32(&c.anchorX)
-	ay := atomic.LoadInt32(&c.anchorY)
-	dx := int(ptX - ax)
-	dy := int(ptY - ay)
-	if c.rawInputActive.Load() && c.rawSeenRel.Load() {
-		if c.rawRemoteCount.Load() > 0 {
-			return
+	// Use live pre-move cursor position so WH_MOUSE_LL deltas match Windows' exact sensitivity,
+	// Enhance Pointer Precision curve, and DPI scaling without jumping when an app warps the cursor.
+	curX := atomic.LoadInt32(&c.anchorX)
+	curY := atomic.LoadInt32(&c.anchorY)
+	if c.getCursorPos != nil {
+		if gx, gy, ok := c.getCursorPos(); ok {
+			curX, curY = int32(gx), int32(gy)
 		}
-		if dx == 0 && dy == 0 {
-			return
+	}
+	dx := int(ptX - curX)
+	dy := int(ptY - curY)
+
+	b := c.ScreenBounds()
+	atEdge := curX <= int32(b.X)+2 || curX >= int32(b.X+b.W)-3 || curY <= int32(b.Y)+2 || curY >= int32(b.Y+b.H)-3
+	if atEdge || (dx == 0 && dy == 0) {
+		clipped := false
+		if c.getClipCursor != nil {
+			clip, ok := c.getClipCursor()
+			clipped = isCursorClippedByApp(clip, ok, b)
 		}
-		// Give WM_INPUT a brief 2-event grace period before falling back to WH_MOUSE_LL deltas.
-		if c.hookRemoteMoves.Add(1) <= 2 {
+		if clipped || atEdge {
+			if c.clearClipCursor != nil {
+				c.clearClipCursor()
+			}
+			if c.getPrimaryRect != nil && c.setCursorPos != nil {
+				cx, cy := c.getPrimaryRect().Center()
+				_ = c.setCursorPos(cx, cy)
+			}
+			stillClipped := false
+			if c.getClipCursor != nil {
+				clip, ok := c.getClipCursor()
+				stillClipped = isCursorClippedByApp(clip, ok, b)
+			}
+			stillAtEdge := false
+			if c.getCursorPos != nil {
+				if gx, gy, ok := c.getCursorPos(); ok {
+					curX, curY = int32(gx), int32(gy)
+					stillAtEdge = curX <= int32(b.X)+2 || curX >= int32(b.X+b.W)-3 || curY <= int32(b.Y)+2 || curY >= int32(b.Y+b.H)-3
+				}
+			}
+			if (stillClipped || stillAtEdge) && dx == 0 && dy == 0 && c.rawInputActive.Load() && c.rawSeenRel.Load() {
+				c.hookClipped.Store(true)
+				return
+			}
+			atomic.StoreInt32(&c.anchorX, curX)
+			atomic.StoreInt32(&c.anchorY, curY)
+			if dx != 0 || dy != 0 {
+				c.hookClipped.Store(false)
+				c.emit(CaptureEvent{
+					Kind: CaptureInput,
+					Input: InputEvent{
+						Type: InputMouseMoveRel,
+						DX:   ClampInt16(dx),
+						DY:   ClampInt16(dy),
+					},
+				})
+			}
 			return
 		}
 	}
+
+	c.hookClipped.Store(false)
+	atomic.StoreInt32(&c.anchorX, curX)
+	atomic.StoreInt32(&c.anchorY, curY)
 	if dx != 0 || dy != 0 {
 		c.emit(CaptureEvent{
 			Kind: CaptureInput,
