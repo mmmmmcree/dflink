@@ -49,20 +49,56 @@ go run ./scripts/build.go -target linux/amd64
 
 ## 注册 `dflink` 全局命令（推荐先执行）
 
-无需额外 `.ps1` / `.sh` 脚本，直接内置跨平台自注册子命令，也避免后台服务引用 `dist/` 或 `Downloads/` 等临时路径：
+二进制不直接提交进 Git 仓库。项目内置跨平台自注册子命令（无需额外 `.ps1` / `.sh` 脚本），可避免后台服务引用 `dist/` 或 `Downloads/` 等临时路径。获取并注册有 3 种方式：
+
+### 方式一：从 GitHub Releases 下载单文件并自注册（推荐无 Go 机器）
 
 ```bash
-# 方式一（有 Go 环境）：一键编译当前平台并注册到 PATH
-go run ./scripts/build.go -install
+# Windows (PowerShell)：
+Invoke-WebRequest -Uri https://github.com/mmmmmcree/dflink/releases/latest/download/dflink-windows-amd64.exe -OutFile dflink-windows-amd64.exe
+.\dflink-windows-amd64.exe install                # 安装到 %LOCALAPPDATA%\dflink\bin 并写入用户 PATH（免管理员）
 
-# 方式二（无 Go 环境，直接用单文件二进制自注册）：
-./dflink-windows-amd64.exe install                # 安装到 %LOCALAPPDATA%\dflink\bin 并写入用户 PATH（免管理员）
+# Linux (amd64)：
+curl -fLO https://github.com/mmmmmcree/dflink/releases/latest/download/dflink-linux-amd64
+chmod +x dflink-linux-amd64
 ./dflink-linux-amd64 install --update-shell       # 安装到 ~/.local/bin 并按需写入 shell 配置
-./dflink-darwin-arm64 install --update-shell      # 安装到 ~/.local/bin 并按需写入 shell 配置
 
+# macOS (Apple Silicon / Intel 可换为 dflink-darwin-amd64)：
+curl -fLO https://github.com/mmmmmcree/dflink/releases/latest/download/dflink-darwin-arm64
+chmod +x dflink-darwin-arm64
+./dflink-darwin-arm64 install --update-shell      # 安装到 ~/.local/bin 并按需写入 shell 配置
+```
+
+### 方式二：本机编好 `dist/` 直接拷贝给从属机
+
+```bash
+# 在装有 Go 的主机编译全部平台产物到 dist/
+go run ./scripts/build.go -target all
+
+# 将 dist/ 中对应单文件拷贝到目标机后执行 install（目标机无需安装 Go）
+./dflink-windows-amd64.exe install
+./dflink-linux-amd64 install --update-shell
+```
+
+### 方式三：有 Go 环境直接从源码一键编译并注册
+
+```bash
+go run ./scripts/build.go -install
+```
+
+```bash
 # 可选参数：--dir PATH 自定义目录，--system 系统级安装（需管理员/root），--no-path 仅复制二进制
 # 卸载：
 dflink uninstall
+```
+
+### 发布新版本（GitHub Releases 自动构建）
+
+推送 `v*` 标签后，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会自动在 Windows / Ubuntu / macOS 三个原生 Runner 上测试并构建全部 6 个平台产物（包含链接 Apple CoreGraphics 的原生 macOS `arm64` / `amd64` 二进制）与 `SHA256SUMS.txt` 并发布到 Releases：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 ---

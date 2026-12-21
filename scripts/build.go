@@ -66,8 +66,19 @@ func main() {
 	var hostBinary string
 	for _, t := range targets {
 		cgo := "0"
+		extraEnv := []string{}
 		if t.goos == "darwin" && runtime.GOOS == "darwin" {
 			cgo = "1"
+			if t.goarch != runtime.GOARCH {
+				clangArch := t.goarch
+				if clangArch == "amd64" {
+					clangArch = "x86_64"
+				}
+				extraEnv = append(extraEnv,
+					"CC=clang -arch "+clangArch,
+					"CXX=clang++ -arch "+clangArch,
+				)
+			}
 		}
 		outPath := filepath.Join(resolvedOut, t.output)
 		fmt.Printf("Building %s/%s (CGO_ENABLED=%s) -> %s\n", t.goos, t.goarch, cgo, outPath)
@@ -80,6 +91,7 @@ func main() {
 			"GOARCH="+t.goarch,
 			"CGO_ENABLED="+cgo,
 		)
+		cmd.Env = append(cmd.Env, extraEnv...)
 		if err := cmd.Run(); err != nil {
 			fatalf("build failed for %s/%s: %v", t.goos, t.goarch, err)
 		}
