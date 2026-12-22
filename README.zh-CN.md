@@ -9,6 +9,7 @@
 - **主机主动加密连接**：主机器（Master）主动连接从属机（Slave `:24801/TCP`），采用 **TLS 1.3 + Ed25519 双向证书固定**、`TCP_NODELAY`、3–5 字节紧凑二进制帧，以及高频心跳（`1.5s` ping / `4.5s` 超时），断联时自动释放焦点与按键防卡键。
 - **IP 变动免操作从属机**：一次安装和配对后自动按 `L0` 上次 IP → `L1` 签名局域网 UDP 广播（`:24802`）→ `L2` 实时主机名解析 → `L3` 可选 `/24` TLS 扫描（`--scan`）恢复；兜底直接执行 `dflink connect <ip>`。
 - **二维坐标网格与统一灵敏度**：Master 位于 `(0,0)`（左 `(-1,0)`、右 `(1,0)`、上 `(0,1)`、下 `(0,-1)`），支持多机串联路由与自动 DPI 倍率换算（保留系统加速曲线，避免双重加速）。
+- **统一文本与文件剪贴板**：无感 `Ctrl+C` → 切屏 → `Ctrl+V`；纯文本走现有 KVM 隧道，文件/文件夹自动切换到独立 mTLS 数据流并做 SHA-256 校验（默认上限 `512 MiB / 2000 文件`，可通过 `clip_file_max_mb` / `clip_file_max_files` 调整）；超大文件可直接用 `dflink cp`。
 - **互为 Master/Slave**：同一台机器可同时运行双角色服务，内置防互锁焦点退让机制。
 - **原生键鼠与自动更新**：Windows（纯 Go 低级钩子 + Raw Input 回退 + `SendInput`）、Linux（纯 Go `evdev` + `uinput`）、macOS（CoreGraphics CGO），内置免 API 限流的 `dflink update`（SHA-256 校验）。
 
@@ -70,6 +71,8 @@ dflink status                                  # 状态、版本、管理员标�
 dflink reconnect [peer] [--scan]               # 按 L0 -> L1 -> L2 (-> L3) 恢复连接
 dflink connect <ip> [--hard-reset]             # 已知 IP 直接恢复连接（Fallback）
 dflink focus <peer|local>                      # 手动切换焦点
+dflink cp ./file.zip <peer>:~/Downloads/       # 大文件/目录直传（无大小限制）
+dflink cp <peer>:~/logs/app.log ./             # 从从属机拉取文件/目录
 dflink layout show                             # 查看以 Master(0,0) 为中心的二维网格
 dflink layout set <peer> <x,y>                 # 如 -1,0 | 1,0 | 0,1 | 0,-1 | 2,0
 dflink layout set <peer> --mouse-scale 1.2     # 微调灵敏度倍率（0=自动）

@@ -18,6 +18,7 @@ import (
 	"dflink/internal/config"
 	"dflink/internal/crypto"
 	"dflink/internal/discovery"
+	"dflink/internal/filexfer"
 	"dflink/internal/ipc"
 	"dflink/internal/kvm"
 	"dflink/internal/proto"
@@ -49,6 +50,7 @@ type StatusSnapshot struct {
 	CaptureReady bool         `json:"capture_ready"`
 	Elevated     *bool        `json:"elevated,omitempty"`
 	CaptureError string       `json:"capture_error,omitempty"`
+	ClipStatus   string       `json:"clip_status,omitempty"`
 	CoordScale   float64      `json:"coord_scale,omitempty"`
 	Peers        []PeerStatus `json:"peers"`
 }
@@ -88,8 +90,9 @@ type Daemon struct {
 	baseCtx      context.Context
 	cancel       context.CancelFunc
 
-	router *Router
-	ipcSrv *ipc.Server
+	router    *Router
+	ipcSrv    *ipc.Server
+	clipCache *filexfer.ClipCache
 }
 
 // New initializes a standalone Master Daemon from configDir.
@@ -127,6 +130,7 @@ func New(opts Options) (*Daemon, error) {
 		cfg:          cfg,
 		controllers:  make(map[string]*peerController),
 		extraTargets: append([]string(nil), opts.ExtraDiscoveryTargets...),
+		clipCache:    filexfer.NewClipCache(config.ClipCacheDir(cfgDir)),
 	}
 	d.router = newRouter(d, cap, clip)
 	return d, nil
@@ -180,6 +184,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 
 	d.router.start(baseCtx)
+	if d.clipCache != nil {
+		go d.clipCache.Prune()
+	}
 	for _, p := range peers {
 		pc := d.ensureController(p.NodeID)
 		pc.startAutoLoop(baseCtx)
@@ -263,6 +270,7 @@ func (d *Daemon) Status() StatusSnapshot {
 		CaptureReady: capReady,
 		Elevated:     elevated,
 		CaptureError: capErr,
+		ClipStatus:   d.router.clipStatus(),
 		CoordScale:   d.masterCoordScale(),
 		Peers:        pStatuses,
 	}
@@ -915,6 +923,18 @@ func (d *Daemon) clipboardSyncEnabled() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.cfg.ClipboardSync
+}
+
+func (d *Daemon) clipFileMaxBytes() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.EffectiveClipFileMaxBytes()
+}
+
+func (d *Daemon) clipFileMaxFiles() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.EffectiveClipFileMaxFiles()
 }
 
 func (d *Daemon) masterName() string {

@@ -484,6 +484,13 @@ type Clipboard interface {
 	WriteText(text string) error
 }
 
+// FileClipboard is optionally implemented by Clipboards that support OS file/folder lists
+// (CF_HDROP on Windows, NSPasteboard file URLs on macOS, text/uri-list on Linux).
+type FileClipboard interface {
+	ReadFiles() ([]string, error)
+	WriteFiles(paths []string) error
+}
+
 // DiagnosticsProvider is optionally implemented by Injectors to report runtime
 // input-injection failures (e.g. Windows UIPI blocking SendInput).
 type DiagnosticsProvider interface {

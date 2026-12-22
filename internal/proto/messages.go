@@ -8,28 +8,49 @@ import (
 
 const ProtocolVersion = 2
 
+const (
+	CapFileTransfer = "file_transfer"
+
+	FileTransferModeClipPush = "clip_push"
+	FileTransferModeClipPull = "clip_pull"
+	FileTransferModeCPPush   = "cp_push"
+	FileTransferModeCPPull   = "cp_pull"
+)
+
+// HasCapability reports whether cap is present in caps.
+func HasCapability(caps []string, cap string) bool {
+	for _, c := range caps {
+		if c == cap {
+			return true
+		}
+	}
+	return false
+}
+
 type HelloMsg struct {
-	Version   int    `json:"version"`
-	NodeID    string `json:"node_id"`
-	Name      string `json:"name"`
-	HardReset bool   `json:"hard_reset,omitempty"`
+	Version      int      `json:"version"`
+	NodeID       string   `json:"node_id"`
+	Name         string   `json:"name"`
+	HardReset    bool     `json:"hard_reset,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type HelloAckMsg struct {
-	OK           bool    `json:"ok"`
-	Version      int     `json:"version"`
-	AppVersion   string  `json:"app_version,omitempty"`
-	NodeID       string  `json:"node_id"`
-	Name         string  `json:"name"`
-	Hostname     string  `json:"hostname,omitempty"`
-	OS           string  `json:"os"`
-	ScreenWidth  int     `json:"screen_width"`
-	ScreenHeight int     `json:"screen_height"`
-	CoordScale   float64 `json:"coord_scale,omitempty"`
-	InputReady   bool    `json:"input_ready"`
-	Elevated     *bool   `json:"elevated,omitempty"`
-	System       *bool   `json:"system,omitempty"`
-	ErrorMessage string  `json:"error,omitempty"`
+	OK           bool     `json:"ok"`
+	Version      int      `json:"version"`
+	AppVersion   string   `json:"app_version,omitempty"`
+	NodeID       string   `json:"node_id"`
+	Name         string   `json:"name"`
+	Hostname     string   `json:"hostname,omitempty"`
+	OS           string   `json:"os"`
+	ScreenWidth  int      `json:"screen_width"`
+	ScreenHeight int      `json:"screen_height"`
+	CoordScale   float64  `json:"coord_scale,omitempty"`
+	InputReady   bool     `json:"input_ready"`
+	Elevated     *bool    `json:"elevated,omitempty"`
+	System       *bool    `json:"system,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	ErrorMessage string   `json:"error,omitempty"`
 }
 
 type EnterMsg struct {
@@ -84,6 +105,62 @@ type StatusMsg struct {
 	Elevated     *bool  `json:"elevated,omitempty"`
 	System       *bool  `json:"system,omitempty"`
 	LastError    string `json:"last_error,omitempty"`
+}
+
+type ClipFilesOfferMsg struct {
+	TransferID string   `json:"transfer_id"`
+	Signature  string   `json:"signature"`
+	FileCount  int      `json:"file_count"`
+	TotalBytes int64    `json:"total_bytes"`
+	TopNames   []string `json:"top_names,omitempty"`
+}
+
+type FileTransferReqMsg struct {
+	Version    int    `json:"version"`
+	Mode       string `json:"mode"`
+	TransferID string `json:"transfer_id,omitempty"`
+	Signature  string `json:"signature,omitempty"`
+	RemotePath string `json:"remote_path,omitempty"`
+	FileCount  int    `json:"file_count,omitempty"`
+	TotalBytes int64  `json:"total_bytes,omitempty"`
+	SingleFile bool   `json:"single_file,omitempty"`
+	RootName   string `json:"root_name,omitempty"`
+}
+
+type FileTransferAckMsg struct {
+	OK         bool   `json:"ok"`
+	Error      string `json:"error,omitempty"`
+	FileCount  int    `json:"file_count,omitempty"`
+	TotalBytes int64  `json:"total_bytes,omitempty"`
+	SingleFile bool   `json:"single_file,omitempty"`
+	RootName   string `json:"root_name,omitempty"`
+}
+
+type FileEntryMsg struct {
+	RelPath string `json:"rel_path"`
+	IsDir   bool   `json:"is_dir,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	Mode    uint32 `json:"mode,omitempty"`
+	ModTime int64  `json:"mod_time,omitempty"`
+}
+
+type FileEntryDoneMsg struct {
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
+}
+
+type FileBatchDoneMsg struct {
+	OK         bool   `json:"ok"`
+	FileCount  int    `json:"file_count"`
+	TotalBytes int64  `json:"total_bytes"`
+	Error      string `json:"error,omitempty"`
+}
+
+type FileBatchAckMsg struct {
+	OK         bool   `json:"ok"`
+	FileCount  int    `json:"file_count"`
+	TotalBytes int64  `json:"total_bytes"`
+	Error      string `json:"error,omitempty"`
 }
 
 type PairReqMsg struct {

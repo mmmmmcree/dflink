@@ -35,9 +35,10 @@ type Options struct {
 	OnEnter       func(msg proto.EnterMsg)
 	OnLeave       func(msg proto.LeaveMsg)
 	OnReleaseAll  func()
-	OnInputConfig func(msg proto.InputConfigMsg)
-	OnClipboard   func(text string)
-	OnScreenInfo  func(msg proto.ScreenInfoMsg)
+	OnInputConfig    func(msg proto.InputConfigMsg)
+	OnClipboard      func(text string)
+	OnClipFilesOffer func(msg proto.ClipFilesOfferMsg)
+	OnScreenInfo     func(msg proto.ScreenInfoMsg)
 	OnCmdReset    func(msg proto.CmdResetMsg) proto.CmdResultMsg
 	OnStatus      func(msg proto.StatusMsg)
 }
@@ -222,6 +223,11 @@ func (s *Session) SendClipboard(text string) error {
 	return s.WriteFrame(proto.FrameClipboard, payload)
 }
 
+// SendClipFilesOffer advertises staged clipboard files for out-of-band mTLS pull.
+func (s *Session) SendClipFilesOffer(msg proto.ClipFilesOfferMsg) error {
+	return s.WriteJSON(proto.FrameClipFilesOffer, msg)
+}
+
 // SendScreenInfo reports slave screen dimensions and OS to the master.
 func (s *Session) SendScreenInfo(msg proto.ScreenInfoMsg) error {
 	return s.WriteJSON(proto.FrameScreenInfo, msg)
@@ -363,6 +369,12 @@ func (s *Session) Run(ctx context.Context) error {
 			text, err := proto.DecodeClipboardText(payload)
 			if err == nil && s.opts.OnClipboard != nil {
 				s.opts.OnClipboard(text)
+			}
+
+		case proto.FrameClipFilesOffer:
+			var msg proto.ClipFilesOfferMsg
+			if err := proto.UnmarshalJSON(payload, &msg); err == nil && s.opts.OnClipFilesOffer != nil {
+				s.opts.OnClipFilesOffer(msg)
 			}
 
 		case proto.FrameScreenInfo:

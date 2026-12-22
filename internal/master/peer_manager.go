@@ -77,6 +77,7 @@ type peerController struct {
 	inputReady    bool
 	elevated      *bool
 	system        *bool
+	capabilities  []string
 	sess          *tunnel.Session
 	manualPause   atomic.Bool
 
@@ -126,6 +127,46 @@ func (pc *peerController) isConnected() bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	return pc.sess != nil && !pc.sess.IsClosed()
+}
+
+func (pc *peerController) supportsFileTransfer() bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return proto.HasCapability(pc.capabilities, proto.CapFileTransfer)
+}
+
+func (pc *peerController) dialFileStream(ctx context.Context) (*tls.Conn, error) {
+	peer, ok := pc.daemon.getPeerCopy(pc.nodeID)
+	if !ok {
+		return nil, fmt.Errorf("unknown peer %s", pc.nodeID)
+	}
+	pc.mu.Lock()
+	addr := pc.connectedAddr
+	pc.mu.Unlock()
+	if addr == "" && peer.LastIP != "" {
+		addr = net.JoinHostPort(peer.LastIP, strconv.Itoa(peer.ControlPort))
+	}
+	if addr == "" {
+		return nil, fmt.Errorf("no reachable address for peer %s", peer.Name)
+	}
+	dctx, dcancel := context.WithTimeout(ctx, 4*time.Second)
+	defer dcancel()
+	dialer := &net.Dialer{}
+	raw, err := dialer.DialContext(dctx, "tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("dial file stream %s: %w", addr, err)
+	}
+	crypto.SetTCPNoDelay(raw)
+	allowed := map[string]struct{}{strings.ToLower(peer.Fingerprint): {}}
+	tc := tls.Client(raw, crypto.MasterTLSConfig(pc.daemon.id, allowed))
+	hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
+	err = tc.HandshakeContext(hctx)
+	hcancel()
+	if err != nil {
+		_ = tc.Close()
+		return nil, fmt.Errorf("file stream tls handshake %s: %w", addr, err)
+	}
+	return tc, nil
 }
 
 func (pc *peerController) sendInput(ev kvm.InputEvent) error {
@@ -480,10 +521,11 @@ func (pc *peerController) attachHandshakedConn(
 		_ = tc.SetDeadline(d)
 	}
 	err := proto.WriteJSON(tc, proto.FrameHello, proto.HelloMsg{
-		Version:   proto.ProtocolVersion,
-		NodeID:    pc.daemon.id.NodeID,
-		Name:      pc.daemon.masterName(),
-		HardReset: hardReset,
+		Version:      proto.ProtocolVersion,
+		NodeID:       pc.daemon.id.NodeID,
+		Name:         pc.daemon.masterName(),
+		HardReset:    hardReset,
+		Capabilities: []string{proto.CapFileTransfer},
 	})
 	if err != nil {
 		_ = tc.Close()
@@ -527,6 +569,9 @@ func (pc *peerController) attachHandshakedConn(
 		},
 		OnClipboard: func(text string) {
 			pc.daemon.router.onPeerClipboard(peer.NodeID, text)
+		},
+		OnClipFilesOffer: func(msg proto.ClipFilesOfferMsg) {
+			pc.daemon.router.onPeerClipFilesOffer(peer.NodeID, msg)
 		},
 		OnScreenInfo: func(msg proto.ScreenInfoMsg) {
 			pc.mu.Lock()
@@ -588,6 +633,7 @@ func (pc *peerController) attachHandshakedConn(
 		pc.coordScale = 1.0
 	}
 	pc.inputReady = ack.InputReady
+	pc.capabilities = append([]string(nil), ack.Capabilities...)
 	if ack.Elevated != nil {
 		v := *ack.Elevated
 		pc.elevated = &v
@@ -623,6 +669,7 @@ func (pc *peerController) attachHandshakedConn(
 			pc.sess = nil
 			pc.state = "disconnected"
 			pc.connectedAddr = ""
+			pc.capabilities = nil
 			pc.lastError = fmt.Sprintf("%v", s.Err())
 		}
 		pc.mu.Unlock()

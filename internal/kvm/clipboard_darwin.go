@@ -3,8 +3,13 @@
 package kvm
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
 
@@ -39,4 +44,89 @@ func (d *darwinClipboard) WriteText(text string) error {
 	_, _ = stdin.Write([]byte(text))
 	_ = stdin.Close()
 	return cmd.Wait()
+}
+
+const jxaReadFilesScript = `
+ObjC.import('AppKit');
+var pb = $.NSPasteboard.generalPasteboard;
+var items = pb.pasteboardItems;
+var out = [];
+if (items) {
+  var n = items.count;
+  for (var i = 0; i < n; i++) {
+    var u = items.objectAtIndex(i).stringForType($.NSPasteboardTypeFileURL);
+    if (u) {
+      var nsurl = $.NSURL.URLWithString(u);
+      if (nsurl) {
+        var fp = nsurl.filePathURL;
+        if (fp && fp.path) {
+          out.push(ObjC.unwrap(fp.path));
+        }
+      }
+    }
+  }
+}
+JSON.stringify(out);
+`
+
+const jxaWriteFilesScript = `
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+var raw = $.NSProcessInfo.processInfo.environment.objectForKey('DFLINK_CLIP_PATHS');
+var paths = raw ? JSON.parse(ObjC.unwrap(raw)) : [];
+var arr = $.NSMutableArray.array;
+for (var i = 0; i < paths.length; i++) {
+  var u = $.NSURL.fileURLWithPath(paths[i]);
+  if (u) arr.addObject(u);
+}
+if (arr.count > 0) {
+  var pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  if (!pb.writeObjects(arr)) {
+    throw new Error('NSPasteboard writeObjects failed');
+  }
+}
+`
+
+func (d *darwinClipboard) ReadFiles() ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", jxaReadFilesScript).Output()
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	var paths []string
+	if err := json.Unmarshal(trimmed, &paths); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+func (d *darwinClipboard) WriteFiles(paths []string) error {
+	cleaned := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		cleaned = append(cleaned, filepath.Clean(p))
+	}
+	if len(cleaned) == 0 {
+		return errors.New("no file paths to write to clipboard")
+	}
+	raw, err := json.Marshal(cleaned)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", jxaWriteFilesScript)
+	cmd.Env = append(os.Environ(), "DFLINK_CLIP_PATHS="+string(raw))
+	return cmd.Run()
 }

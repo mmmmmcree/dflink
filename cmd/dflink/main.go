@@ -15,6 +15,7 @@ import (
 	"dflink/internal/config"
 	"dflink/internal/crypto"
 	"dflink/internal/discovery"
+	"dflink/internal/filexfer"
 	"dflink/internal/ipc"
 	"dflink/internal/master"
 	"dflink/internal/priority"
@@ -71,6 +72,8 @@ func main() {
 		err = cmdDisconnect(args)
 	case "focus":
 		err = cmdFocus(args)
+	case "cp":
+		err = cmdCp(args)
 	case "reset":
 		err = cmdReset(args)
 	case "layout":
@@ -113,6 +116,7 @@ Master CLI commands (talk to running master daemon):
   dflink connect <ip[:port]> [--peer NAME] [--hard-reset]   # fallback by known IP
   dflink disconnect [peer-name]
   dflink focus <peer-name|local>
+  dflink cp <src...> <dst> [--addr IP[:PORT]] [--config-dir DIR] # copy files/dirs (unlimited)
   dflink reset <peer-name> [--hard]
   dflink layout show                                        # show 2D coordinate grid (master is (0,0))
   dflink layout set <peer-name> [left|right|up|down|x,y] [--swap-cmd-ctrl=true|false] [--mouse-scale N] [--scroll-scale N] [--invert-scroll=true|false]
@@ -582,6 +586,9 @@ func cmdSlave(args []string) error {
 		if st.InputError != "" {
 			fmt.Printf("Input error: %s\n", st.InputError)
 		}
+		if st.ClipStatus != "" {
+			fmt.Printf("Clipboard: %s\n", st.ClipStatus)
+		}
 		remoteStr := ""
 		if st.RemoteControlled {
 			remoteStr = " | Remote controlled: true"
@@ -761,6 +768,9 @@ func cmdStatus(args []string) error {
 	if st.CaptureError != "" {
 		fmt.Printf("  capture_error: %s\n", st.CaptureError)
 	}
+	if st.ClipStatus != "" {
+		fmt.Printf("  clipboard: %s\n", st.ClipStatus)
+	}
 	if len(st.Peers) == 0 {
 		fmt.Println("No paired peers yet. Run `dflink slave pair` on slave, then `dflink pair <token>` here.")
 		return nil
@@ -919,6 +929,82 @@ func cmdDisconnect(args []string) error {
 		return err
 	}
 	fmt.Println("Disconnected.")
+	return nil
+}
+
+func formatBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.2f MiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func cmdCp(args []string) error {
+	fs := flag.NewFlagSet("cp", flag.ContinueOnError)
+	cfgDirFlag := fs.String("config-dir", "", "config directory")
+	addrFlag := fs.String("addr", "", "optional explicit slave IP[:port]")
+	pos, err := parseFlagsWithPositionals(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 2 {
+		return fmt.Errorf("usage: dflink cp <src...> <dst> [--addr IP[:PORT]] [--config-dir DIR]")
+	}
+	srcArgs := pos[:len(pos)-1]
+	dstArg := pos[len(pos)-1]
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	start := time.Now()
+	lastPrint := time.Time{}
+	printedProgress := false
+	onProgress := func(p filexfer.Progress) {
+		now := time.Now()
+		if !lastPrint.IsZero() && now.Sub(lastPrint) < 100*time.Millisecond && (p.TotalBytes <= 0 || p.BytesTransferred < p.TotalBytes) {
+			return
+		}
+		lastPrint = now
+		elapsed := now.Sub(start).Seconds()
+		rate := ""
+		if elapsed > 0.05 {
+			rate = fmt.Sprintf(" (%s/s)", formatBytes(int64(float64(p.BytesTransferred)/elapsed)))
+		}
+		if p.TotalBytes > 0 {
+			pct := float64(p.BytesTransferred) * 100 / float64(p.TotalBytes)
+			if pct > 100 {
+				pct = 100
+			}
+			fmt.Fprintf(os.Stderr, "\r%5.1f%%  %s / %s%s  %s", pct, formatBytes(p.BytesTransferred), formatBytes(p.TotalBytes), rate, p.CurrentFile)
+		} else {
+			fmt.Fprintf(os.Stderr, "\r%s%s  %s", formatBytes(p.BytesTransferred), rate, p.CurrentFile)
+		}
+		printedProgress = true
+	}
+
+	sum, err := master.Copy(ctx, srcArgs, dstArg, master.CopyOptions{
+		ConfigDir:    *cfgDirFlag,
+		AddrOverride: *addrFlag,
+		OnProgress:   onProgress,
+	})
+	if printedProgress {
+		fmt.Fprintln(os.Stderr)
+	}
+	if err != nil {
+		return err
+	}
+	elapsed := time.Since(start)
+	if sum.Direction == "push" {
+		fmt.Printf("Copied %d file(s) (%s) -> %s (%s) in %s\n", sum.FileCount, formatBytes(sum.TotalBytes), sum.PeerName, sum.PeerAddr, elapsed.Truncate(10*time.Millisecond))
+	} else {
+		fmt.Printf("Copied %d file(s) (%s) <- %s (%s) in %s\n", sum.FileCount, formatBytes(sum.TotalBytes), sum.PeerName, sum.PeerAddr, elapsed.Truncate(10*time.Millisecond))
+	}
 	return nil
 }
 

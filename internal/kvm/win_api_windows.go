@@ -51,8 +51,10 @@ var (
 	procOpenClipboard                 = modUser32.NewProc("OpenClipboard")
 	procCloseClipboard                = modUser32.NewProc("CloseClipboard")
 	procEmptyClipboard                = modUser32.NewProc("EmptyClipboard")
-	procGetClipboardData              = modUser32.NewProc("GetClipboardData")
-	procSetClipboardData              = modUser32.NewProc("SetClipboardData")
+	procGetClipboardData           = modUser32.NewProc("GetClipboardData")
+	procSetClipboardData           = modUser32.NewProc("SetClipboardData")
+	procIsClipboardFormatAvailable = modUser32.NewProc("IsClipboardFormatAvailable")
+	procRegisterClipboardFormatW   = modUser32.NewProc("RegisterClipboardFormatW")
 
 	procGetCurrentThreadId = modKernel32.NewProc("GetCurrentThreadId")
 	procGetCurrentProcess  = modKernel32.NewProc("GetCurrentProcess")
@@ -138,8 +140,11 @@ const (
 	vkControl = 0x11
 	vkMenu    = 0x12
 
-	cfUnicodeText = 13
-	gmemMoveable  = 0x0002
+	cfUnicodeText  = 13
+	cfHDrop        = 15
+	gmemMoveable   = 0x0002
+	gmemZeroInit   = 0x0040
+	dropEffectCopy = 1
 
 	dpiAwarenessContextPerMonitorAwareV2 = ^uintptr(3)
 

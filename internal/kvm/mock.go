@@ -214,10 +214,11 @@ func (m *MockInjector) ClearEvents() {
 func (m *MockInjector) ResetCount() int32   { return m.resets.Load() }
 func (m *MockInjector) ReleaseCount() int32 { return m.releases.Load() }
 
-// MockClipboard is an in-memory Clipboard for testing.
+// MockClipboard is an in-memory Clipboard + FileClipboard for testing.
 type MockClipboard struct {
-	mu   sync.Mutex
-	text string
+	mu    sync.Mutex
+	text  string
+	files []string
 }
 
 func (c *MockClipboard) ReadText() (string, error) {
@@ -229,6 +230,24 @@ func (c *MockClipboard) ReadText() (string, error) {
 func (c *MockClipboard) WriteText(text string) error {
 	c.mu.Lock()
 	c.text = text
+	c.files = nil
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *MockClipboard) ReadFiles() ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.files) == 0 {
+		return nil, nil
+	}
+	return append([]string(nil), c.files...), nil
+}
+
+func (c *MockClipboard) WriteFiles(paths []string) error {
+	c.mu.Lock()
+	c.text = ""
+	c.files = append([]string(nil), paths...)
 	c.mu.Unlock()
 	return nil
 }

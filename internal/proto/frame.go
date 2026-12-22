@@ -31,9 +31,17 @@ const (
 	FrameEnter      FrameType = 0x21
 	FrameLeave      FrameType = 0x22
 	FrameReleaseAll FrameType = 0x23
-	FrameClipboard   FrameType = 0x24
-	FrameScreenInfo  FrameType = 0x25
-	FrameInputConfig FrameType = 0x26
+	FrameClipboard       FrameType = 0x24
+	FrameScreenInfo      FrameType = 0x25
+	FrameInputConfig     FrameType = 0x26
+	FrameClipFilesOffer  FrameType = 0x27
+	FrameFileTransferReq FrameType = 0x30
+	FrameFileTransferAck FrameType = 0x31
+	FrameFileEntry       FrameType = 0x32
+	FrameFileChunk       FrameType = 0x33
+	FrameFileEntryDone   FrameType = 0x34
+	FrameFileBatchDone   FrameType = 0x35
+	FrameFileBatchAck    FrameType = 0x36
 )
 
 const ClipboardFormatUTF8 byte = 0x01

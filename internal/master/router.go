@@ -3,10 +3,12 @@ package master
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
 	"dflink/internal/config"
+	"dflink/internal/filexfer"
 	"dflink/internal/ipc"
 	"dflink/internal/kvm"
 	"dflink/internal/proto"
@@ -48,6 +50,13 @@ type Router struct {
 	startOnce  sync.Once
 	stopCh     chan struct{}
 	stopOnce   sync.Once
+
+	clipMu             sync.Mutex
+	clipCancel         context.CancelFunc
+	lastLocalClipPaths []string
+	lastLocalClipSig   string
+	syncedPeerSigs     map[string]string
+	clipNote           string
 }
 
 func newRouter(d *Daemon, cap kvm.Capturer, clip kvm.Clipboard) *Router {
@@ -58,6 +67,34 @@ func newRouter(d *Daemon, cap kvm.Capturer, clip kvm.Clipboard) *Router {
 		pendingRelease: make(map[string]chan struct{}),
 		sendNotify:     make(chan struct{}, 1),
 		stopCh:         make(chan struct{}),
+		syncedPeerSigs: make(map[string]string),
+	}
+}
+
+func (r *Router) clipStatus() string {
+	r.clipMu.Lock()
+	defer r.clipMu.Unlock()
+	return r.clipNote
+}
+
+func (r *Router) setClipNote(note string) {
+	r.clipMu.Lock()
+	r.clipNote = note
+	r.clipMu.Unlock()
+}
+
+func (r *Router) startClipTransferCtx() (context.Context, context.CancelFunc) {
+	base := r.daemon.lifecycleCtx()
+	ctx, cancel := context.WithCancel(base)
+	r.clipMu.Lock()
+	prev := r.clipCancel
+	r.clipCancel = cancel
+	r.clipMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return ctx, func() {
+		cancel()
 	}
 }
 
@@ -88,6 +125,13 @@ func (r *Router) start(ctx context.Context) {
 
 func (r *Router) stop() {
 	_ = r.returnToLocal(kvm.EdgeNone, 0.5)
+	r.clipMu.Lock()
+	cancel := r.clipCancel
+	r.clipCancel = nil
+	r.clipMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	r.stopOnce.Do(func() { close(r.stopCh) })
 	if r.capturer != nil {
 		_ = r.capturer.Stop()
@@ -405,14 +449,95 @@ func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64)
 		_ = r.capturer.SetRemoteCapture(true, kvm.EdgeNone, 0)
 	}
 	if r.daemon.clipboardSyncEnabled() && r.clipboard != nil {
-		go func(s *tunnel.Session) {
-			if text, err := r.clipboard.ReadText(); err == nil && text != "" {
-				_ = s.SendClipboard(text)
-			}
-		}(sess)
+		go r.syncClipboardToPeer(peerID, sess)
 	}
 	r.daemon.logger.Printf("focus -> slave %q (%s) pos=%s", peer.Name, peerID, peer.Position)
 	return nil
+}
+
+func (r *Router) syncClipboardToPeer(peerID string, sess *tunnel.Session) {
+	if !r.daemon.clipboardSyncEnabled() || r.clipboard == nil || sess == nil || sess.IsClosed() {
+		return
+	}
+	pc := r.daemon.getController(peerID)
+	if pc == nil {
+		return
+	}
+	maxBytes := r.daemon.clipFileMaxBytes()
+	maxFiles := r.daemon.clipFileMaxFiles()
+
+	if fc, ok := r.clipboard.(kvm.FileClipboard); ok && pc.supportsFileTransfer() && maxBytes > 0 {
+		files, err := fc.ReadFiles()
+		if err == nil && len(files) > 0 {
+			r.clipMu.Lock()
+			samePaths := filexfer.EqualPathSets(files, r.lastLocalClipPaths)
+			lastSig := r.lastLocalClipSig
+			peerSig := r.syncedPeerSigs[peerID]
+			r.clipMu.Unlock()
+
+			if samePaths && lastSig != "" && peerSig == lastSig {
+				return
+			}
+			plan, perr := filexfer.BuildPlan(files, filexfer.PlanLimits{MaxBytes: maxBytes, MaxEntries: maxFiles})
+			if perr != nil {
+				note := fmt.Sprintf("clipboard files skipped (%v); use `dflink cp`", perr)
+				r.setClipNote(note)
+				r.daemon.logger.Printf("%s", note)
+				return
+			}
+			r.clipMu.Lock()
+			alreadySynced := r.syncedPeerSigs[peerID] == plan.Signature
+			if !samePaths || r.lastLocalClipSig != plan.Signature {
+				r.lastLocalClipPaths = append([]string(nil), files...)
+				r.lastLocalClipSig = plan.Signature
+			}
+			r.clipMu.Unlock()
+			if alreadySynced {
+				return
+			}
+
+			xferCtx, done := r.startClipTransferCtx()
+			defer done()
+			tc, err := pc.dialFileStream(xferCtx)
+			if err != nil {
+				note := fmt.Sprintf("clipboard file push dial failed: %v", err)
+				r.setClipNote(note)
+				r.daemon.logger.Printf("%s", note)
+				return
+			}
+			defer tc.Close()
+			_, err = filexfer.Push(xferCtx, tc, proto.FileTransferReqMsg{
+				Version:   proto.ProtocolVersion,
+				Mode:      proto.FileTransferModeClipPush,
+				Signature: plan.Signature,
+			}, plan, nil)
+			if err != nil {
+				note := fmt.Sprintf("clipboard file push failed: %v", err)
+				r.setClipNote(note)
+				r.daemon.logger.Printf("%s", note)
+				return
+			}
+			r.clipMu.Lock()
+			if r.syncedPeerSigs == nil {
+				r.syncedPeerSigs = make(map[string]string)
+			}
+			r.syncedPeerSigs[peerID] = plan.Signature
+			r.clipNote = ""
+			r.clipMu.Unlock()
+			r.daemon.logger.Printf("synced %d clipboard file(s) (%d bytes) -> peer %s", plan.FileCount, plan.TotalBytes, peerID)
+			return
+		}
+	}
+
+	if text, err := r.clipboard.ReadText(); err == nil && text != "" {
+		r.clipMu.Lock()
+		r.lastLocalClipPaths = nil
+		r.lastLocalClipSig = ""
+		r.syncedPeerSigs = make(map[string]string)
+		r.clipNote = ""
+		r.clipMu.Unlock()
+		_ = sess.SendClipboard(text)
+	}
 }
 
 func (r *Router) switchPeerToPeer(fromPeerID string, expectedSeq uint64, toPeerID string, leaveEdge kvm.Edge, normPos float64) {
@@ -561,11 +686,132 @@ func (r *Router) onPeerLeave(peerID string, slaveEdge kvm.Edge, normPos float64,
 	r.switchPeerToPeer(peerID, seq, target.NodeID, slaveEdge, normPos)
 }
 
-func (r *Router) onPeerClipboard(_ string, text string) {
+func (r *Router) onPeerClipboard(fromPeerID string, text string) {
 	if !r.daemon.clipboardSyncEnabled() || r.clipboard == nil {
 		return
 	}
+	r.clipMu.Lock()
+	r.lastLocalClipPaths = nil
+	r.lastLocalClipSig = ""
+	r.syncedPeerSigs = make(map[string]string)
+	r.clipNote = ""
+	r.clipMu.Unlock()
 	_ = r.clipboard.WriteText(text)
+
+	// Relay text clipboard directly when sliding from Slave A -> Slave B.
+	r.mu.Lock()
+	activeID := r.activePeerID
+	r.mu.Unlock()
+	if activeID != "" && activeID != fromPeerID {
+		if pc := r.daemon.getController(activeID); pc != nil {
+			if sess := pc.activeSession(); sess != nil && !sess.IsClosed() {
+				go func(s *tunnel.Session, t string) {
+					_ = s.SendClipboard(t)
+				}(sess, text)
+			}
+		}
+	}
+}
+
+func (r *Router) onPeerClipFilesOffer(fromPeerID string, msg proto.ClipFilesOfferMsg) {
+	// Spawn immediately so the tunnel read loop never blocks on disk or file stream I/O.
+	go func() {
+		if !r.daemon.clipboardSyncEnabled() || r.clipboard == nil {
+			return
+		}
+		fc, ok := r.clipboard.(kvm.FileClipboard)
+		if !ok {
+			return
+		}
+		maxBytes := r.daemon.clipFileMaxBytes()
+		maxFiles := r.daemon.clipFileMaxFiles()
+		if maxBytes <= 0 {
+			return
+		}
+		if msg.TotalBytes > maxBytes {
+			note := fmt.Sprintf("clipboard files skipped (%d bytes > limit %d); use `dflink cp`", msg.TotalBytes, maxBytes)
+			r.setClipNote(note)
+			r.daemon.logger.Printf("%s", note)
+			return
+		}
+		if msg.FileCount > maxFiles {
+			note := fmt.Sprintf("clipboard files skipped (%d files > limit %d); use `dflink cp`", msg.FileCount, maxFiles)
+			r.setClipNote(note)
+			r.daemon.logger.Printf("%s", note)
+			return
+		}
+		r.clipMu.Lock()
+		dup := msg.Signature != "" && r.lastLocalClipSig == msg.Signature
+		r.clipMu.Unlock()
+		if dup {
+			return
+		}
+
+		fromPC := r.daemon.getController(fromPeerID)
+		if fromPC == nil {
+			return
+		}
+		xferCtx, done := r.startClipTransferCtx()
+		defer done()
+		tc, err := fromPC.dialFileStream(xferCtx)
+		if err != nil {
+			note := fmt.Sprintf("clipboard file pull dial failed: %v", err)
+			r.setClipNote(note)
+			r.daemon.logger.Printf("%s", note)
+			return
+		}
+		defer tc.Close()
+
+		batchDir, err := r.daemon.clipCache.PrepareBatchDir()
+		if err != nil {
+			note := fmt.Sprintf("clipboard cache dir failed: %v", err)
+			r.setClipNote(note)
+			r.daemon.logger.Printf("%s", note)
+			return
+		}
+		limits := filexfer.PlanLimits{MaxBytes: maxBytes, MaxEntries: maxFiles}
+		res, err := filexfer.Pull(xferCtx, tc, proto.FileTransferReqMsg{
+			Version:    proto.ProtocolVersion,
+			Mode:       proto.FileTransferModeClipPull,
+			TransferID: msg.TransferID,
+			Signature:  msg.Signature,
+		}, batchDir, limits, nil)
+		if err != nil {
+			_ = os.RemoveAll(batchDir)
+			note := fmt.Sprintf("clipboard file pull failed: %v", err)
+			r.setClipNote(note)
+			r.daemon.logger.Printf("%s", note)
+			return
+		}
+		if len(res.DestPaths) > 0 {
+			if err := fc.WriteFiles(res.DestPaths); err != nil {
+				note := fmt.Sprintf("clipboard write files failed: %v", err)
+				r.setClipNote(note)
+				r.daemon.logger.Printf("%s", note)
+				return
+			}
+			r.clipMu.Lock()
+			r.lastLocalClipPaths = append([]string(nil), res.DestPaths...)
+			r.lastLocalClipSig = msg.Signature
+			r.syncedPeerSigs = map[string]string{fromPeerID: msg.Signature}
+			r.clipNote = ""
+			r.clipMu.Unlock()
+		}
+		r.daemon.clipCache.Prune()
+		r.daemon.logger.Printf("received %d clipboard file(s) (%d bytes) <- peer %s", res.FileCount, res.TotalBytes, fromPeerID)
+
+		// Relay directly to another focused Slave when sliding from Slave A -> Slave B.
+		r.mu.Lock()
+		activeID := r.activePeerID
+		r.mu.Unlock()
+		if activeID != "" && activeID != fromPeerID {
+			if targetPC := r.daemon.getController(activeID); targetPC != nil {
+				if targetSess := targetPC.activeSession(); targetSess != nil && !targetSess.IsClosed() {
+					go r.syncClipboardToPeer(activeID, targetSess)
+				}
+			}
+		}
+	}()
 }
 
 func (r *Router) onPeerDisconnected(peerID string) {

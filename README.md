@@ -9,6 +9,7 @@ Standalone, zero-GUI, zero-third-party-dependency, cross-platform (**Windows / m
 - **Master-initiated encrypted tunnel**: TLS 1.3 + Ed25519 pinned-cert single TCP connection (`:24801`, `TCP_NODELAY`), compact 3–5 byte binary input frames, and fast heartbeat (`1.5s` ping / `4.5s` timeout) with automatic focus return and key release on disconnect.
 - **Zero-touch IP recovery**: After one-time setup, reconnect recovers automatically via `L0` last IP → `L1` signed LAN UDP broadcast (`:24802`) → `L2` fresh hostname lookup → `L3` optional `/24` TLS scan (`--scan`). Direct IP fallback: `dflink connect <ip>`.
 - **2D coordinate layout & unified sensitivity**: Master sits at `(0,0)` (left `(-1,0)`, right `(1,0)`, up `(0,1)`, down `(0,-1)`) with multi-hop routing and automatic DPI/scale conversion (preserving native acceleration without double acceleration).
+- **Unified text & file clipboard**: Press `Ctrl+C` -> switch screen -> `Ctrl+V` transparently; plain text stays in-band while files/folders automatically stream over an independent mTLS connection (SHA-256 verified, default limit `512 MiB / 2000 files`, configurable via `clip_file_max_mb` / `clip_file_max_files`). Use `dflink cp` for arbitrarily large files.
 - **Mutual Master/Slave**: Both roles can run on the same host with automatic anti-deadlock focus yield.
 - **Native input & self-update**: Windows (pure Go LL hooks + Raw Input fallback + `SendInput`), Linux (pure Go `evdev` + `uinput`), macOS (CoreGraphics CGO), plus rate-limit-free `dflink update` with SHA-256 verification.
 
@@ -69,7 +70,9 @@ dflink pair <token> --position right
 dflink status                                  # status, version, admin flag, coords, scale, RTT, errors
 dflink reconnect [peer] [--scan]               # L0 -> L1 -> L2 (-> L3) recovery
 dflink connect <ip> [--hard-reset]             # direct IP fallback
-dflink focus <peer|local>                      # switch focus manually
+dflink focus <peer-name|local>                 # switch focus manually
+dflink cp ./file.zip <peer>:~/Downloads/       # copy large files/dirs directly (no size limit)
+dflink cp <peer>:~/logs/app.log ./             # pull files/dirs from slave
 dflink layout show                             # show 2D grid around Master (0,0)
 dflink layout set <peer> <x,y>                 # e.g. -1,0 | 1,0 | 0,1 | 0,-1 | 2,0
 dflink layout set <peer> --mouse-scale 1.2     # fine-tune speed (0 = auto)

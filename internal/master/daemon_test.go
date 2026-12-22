@@ -2,17 +2,22 @@ package master
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"dflink/internal/config"
+	"dflink/internal/crypto"
 	"dflink/internal/ipc"
 	"dflink/internal/kvm"
+	"dflink/internal/proto"
 	"dflink/internal/slave"
 )
 
@@ -1021,4 +1026,363 @@ func TestReconnectErrorPreservesAllTierErrors(t *testing.T) {
 			t.Errorf("expected peer LastError to contain %q, got %q", want, statuses[0].LastError)
 		}
 	}
+}
+
+func TestClipboardAutoDispatchTextAndFilesBidirectional(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveDir := t.TempDir()
+	masterDir := t.TempDir()
+
+	s1, inj1, sClip1 := newTestSlave(t, slaveDir)
+	if err := s1.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+
+	m, mCap, mClip := newTestMaster(t, masterDir, s1.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pairResp := s1.StartPairingWindow(2 * time.Minute)
+	if _, err := m.Pair(ctx, pairResp.Token, s1.ControlAddr(), "right", "pc1", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare single file + nested folder on Master
+	srcRoot := t.TempDir()
+	f1 := filepath.Join(srcRoot, "doc.txt")
+	folder := filepath.Join(srcRoot, "assets")
+	if err := os.MkdirAll(filepath.Join(folder, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f1, []byte("master-doc-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "sub", "data.bin"), []byte("nested-binary-123"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Master -> Slave file + folder auto-dispatch
+	_ = mClip.WriteFiles([]string{f1, folder})
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeRight, NormPos: 0.5})
+	waitForCondition(t, 3*time.Second, func() bool {
+		files, _ := sClip1.ReadFiles()
+		return len(files) == 2
+	}, "master->slave clipboard files staged")
+	sFiles, _ := sClip1.ReadFiles()
+	var gotDoc, gotNested []byte
+	for _, p := range sFiles {
+		switch filepath.Base(p) {
+		case "doc.txt":
+			gotDoc, _ = os.ReadFile(p)
+		case "assets":
+			gotNested, _ = os.ReadFile(filepath.Join(p, "sub", "data.bin"))
+		}
+	}
+	if string(gotDoc) != "master-doc-content" || string(gotNested) != "nested-binary-123" {
+		t.Fatalf("staged files mismatch: doc=%q nested=%q paths=%v", gotDoc, gotNested, sFiles)
+	}
+
+	// 2. Return to Master without changing Slave clipboard -> NO echo back!
+	inj1.TriggerLeave(kvm.EdgeLeft, 0.5)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return m.Status().ActiveFocus == "local"
+	}, "return to local")
+	time.Sleep(150 * time.Millisecond)
+	mFilesAfterEcho, _ := mClip.ReadFiles()
+	if len(mFilesAfterEcho) != 2 || filepath.Clean(mFilesAfterEcho[0]) != filepath.Clean(f1) {
+		t.Fatalf("expected no echo back to master clipboard, got %v", mFilesAfterEcho)
+	}
+
+	// 3. Slave copies a new file -> leaves to Master -> pulled via FrameClipFilesOffer + clip_pull
+	if err := m.FocusPeer("pc1"); err != nil {
+		t.Fatal(err)
+	}
+	slaveSrc := filepath.Join(t.TempDir(), "from-slave.txt")
+	if err := os.WriteFile(slaveSrc, []byte("slave-file-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = sClip1.WriteFiles([]string{slaveSrc})
+	inj1.TriggerLeave(kvm.EdgeLeft, 0.5)
+	waitForCondition(t, 3*time.Second, func() bool {
+		files, _ := mClip.ReadFiles()
+		return len(files) == 1 && filepath.Base(files[0]) == "from-slave.txt"
+	}, "slave->master clipboard file pulled")
+	mFiles, _ := mClip.ReadFiles()
+	gotSlaveFile, err := os.ReadFile(mFiles[0])
+	if err != nil || string(gotSlaveFile) != "slave-file-payload" {
+		t.Fatalf("pulled file mismatch: err=%v body=%q", err, gotSlaveFile)
+	}
+
+	// 4. Plain text still routes via FrameClipboard
+	_ = mClip.WriteText("plain-text-again")
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeRight, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool {
+		txt, _ := sClip1.ReadText()
+		return txt == "plain-text-again"
+	}, "plain text sync after file sync")
+	inj1.TriggerLeave(kvm.EdgeLeft, 0.5)
+	waitForCondition(t, 2*time.Second, func() bool { return m.Status().ActiveFocus == "local" }, "back local")
+
+	// 5. Oversized file skipped gracefully with ClipStatus set while KVM input still works
+	m.mu.Lock()
+	m.cfg.ClipFileMaxMB = 1
+	m.mu.Unlock()
+	bigPath := filepath.Join(t.TempDir(), "huge.bin")
+	if err := os.WriteFile(bigPath, make([]byte, 2<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = mClip.WriteFiles([]string{bigPath})
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeRight, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return strings.Contains(m.Status().ClipStatus, "dflink cp")
+	}, "oversized clip status note")
+	inj1.ClearEvents()
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyA, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool { return len(inj1.Events()) == 1 }, "kvm input works despite skipped clip file")
+}
+
+func TestClipboardFilesRelaySlaveToSlave(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sA, injA, clipA := newTestSlave(t, t.TempDir())
+	if err := sA.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer sA.Close()
+
+	sB, _, clipB := newTestSlave(t, t.TempDir())
+	if err := sB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer sB.Close()
+
+	m, _, _ := newTestMaster(t, t.TempDir(), "")
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	tokA := sA.StartPairingWindow(2 * time.Minute).Token
+	if _, err := m.Pair(ctx, tokA, sA.ControlAddr(), "-1,0", "slaveA", false); err != nil {
+		t.Fatal(err)
+	}
+	tokB := sB.StartPairingWindow(2 * time.Minute).Token
+	if _, err := m.Pair(ctx, tokB, sB.ControlAddr(), "-2,0", "slaveB", false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.FocusPeer("slaveA"); err != nil {
+		t.Fatal(err)
+	}
+	relaySrc := filepath.Join(t.TempDir(), "relay.txt")
+	if err := os.WriteFile(relaySrc, []byte("from-A-to-B"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = clipA.WriteFiles([]string{relaySrc})
+	injA.TriggerLeave(kvm.EdgeLeft, 0.5)
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		return m.Status().ActiveFocus == "slaveB"
+	}, "focus switched slaveA -> slaveB")
+	waitForCondition(t, 3*time.Second, func() bool {
+		files, _ := clipB.ReadFiles()
+		return len(files) == 1 && filepath.Base(files[0]) == "relay.txt"
+	}, "clipboard file relayed slaveA -> slaveB")
+	bFiles, _ := clipB.ReadFiles()
+	got, err := os.ReadFile(bFiles[0])
+	if err != nil || string(got) != "from-A-to-B" {
+		t.Fatalf("relay mismatch: err=%v body=%q", err, got)
+	}
+}
+
+func TestCopyCommandPushAndPull(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveDir := t.TempDir()
+	masterDir := t.TempDir()
+
+	s, _, _ := newTestSlave(t, slaveDir)
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, _, _ := newTestMaster(t, masterDir, s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	tok := s.StartPairingWindow(2 * time.Minute).Token
+	if _, err := m.Pair(ctx, tok, s.ControlAddr(), "right", "pc1", false); err != nil {
+		t.Fatal(err)
+	}
+
+	localSrc := t.TempDir()
+	remoteDst := t.TempDir()
+	pullDst := t.TempDir()
+
+	f1 := filepath.Join(localSrc, "hello.txt")
+	f2 := filepath.Join(localSrc, "extra.txt")
+	subDir := filepath.Join(localSrc, "pkg")
+	if err := os.MkdirAll(filepath.Join(subDir, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f1, []byte("hello-copy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, []byte("extra-copy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "item.bin"), []byte("pkg-item"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := CopyOptions{ConfigDir: masterDir, AddrOverride: s.ControlAddr()}
+
+	// Push single file with rename
+	renamed := filepath.Join(remoteDst, "renamed.txt")
+	sum, err := Copy(ctx, []string{f1}, "pc1:"+renamed, opts)
+	if err != nil || sum.FileCount != 1 {
+		t.Fatalf("push single rename failed: sum=%+v err=%v", sum, err)
+	}
+	if b, _ := os.ReadFile(renamed); string(b) != "hello-copy" {
+		t.Fatalf("renamed file content mismatch: %q", b)
+	}
+
+	// Push nested directory
+	if _, err := Copy(ctx, []string{subDir}, "pc1:"+remoteDst+string(filepath.Separator), opts); err != nil {
+		t.Fatalf("push dir failed: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(remoteDst, "pkg", "item.bin")); string(b) != "pkg-item" {
+		t.Fatalf("pushed dir item mismatch: %q", b)
+	}
+	if fi, err := os.Stat(filepath.Join(remoteDst, "pkg", "empty")); err != nil || !fi.IsDir() {
+		t.Fatalf("expected empty dir on slave")
+	}
+
+	// Push multiple files
+	multiDst := filepath.Join(remoteDst, "multi")
+	if _, err := Copy(ctx, []string{f1, f2}, "pc1:"+multiDst, opts); err != nil {
+		t.Fatalf("push multi failed: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(multiDst, "extra.txt")); string(b) != "extra-copy" {
+		t.Fatalf("multi push extra.txt mismatch: %q", b)
+	}
+
+	// Pull single file
+	pulledFile := filepath.Join(pullDst, "got.txt")
+	if _, err := Copy(ctx, []string{"pc1:" + renamed}, pulledFile, opts); err != nil {
+		t.Fatalf("pull single failed: %v", err)
+	}
+	if b, _ := os.ReadFile(pulledFile); string(b) != "hello-copy" {
+		t.Fatalf("pulled file mismatch: %q", b)
+	}
+
+	// Pull nested directory
+	if _, err := Copy(ctx, []string{"pc1:" + filepath.Join(remoteDst, "pkg")}, pullDst, opts); err != nil {
+		t.Fatalf("pull dir failed: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(pullDst, "pkg", "item.bin")); string(b) != "pkg-item" {
+		t.Fatalf("pulled dir item mismatch: %q", b)
+	}
+}
+
+func TestFileTransferRejectsUntrustedMaster(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, _, _ := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	evilID, err := crypto.LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{proto.FileTransferModeClipPush, proto.FileTransferModeCPPull} {
+		raw, err := net.DialTimeout("tcp", s.ControlAddr(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc := tls.Client(raw, crypto.MasterTLSConfig(evilID, nil))
+		if err := tc.Handshake(); err != nil {
+			_ = tc.Close()
+			t.Fatal(err)
+		}
+		_ = proto.WriteJSON(tc, proto.FrameFileTransferReq, proto.FileTransferReqMsg{
+			Version:    proto.ProtocolVersion,
+			Mode:       mode,
+			RemotePath: "secret.txt",
+		})
+		typ, payload, err := proto.ReadFrameLimit(tc, 64<<10)
+		_ = tc.Close()
+		if err != nil || typ != proto.FrameFileTransferAck {
+			t.Fatalf("mode=%s expected FrameFileTransferAck, got typ=%d err=%v", mode, typ, err)
+		}
+		var ack proto.FileTransferAckMsg
+		if err := proto.UnmarshalJSON(payload, &ack); err != nil {
+			t.Fatal(err)
+		}
+		if ack.OK {
+			t.Fatalf("mode=%s expected untrusted master to be rejected", mode)
+		}
+	}
+}
+
+func TestLegacyPeerWithoutFileCapabilityFallsBackToText(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, _, sClip := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, mClip := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	tok := s.StartPairingWindow(2 * time.Minute).Token
+	peer, err := m.Pair(ctx, tok, s.ControlAddr(), "right", "legacy", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an older v0.1.7 slave that did not advertise CapFileTransfer.
+	pc := m.getController(peer.NodeID)
+	pc.mu.Lock()
+	pc.capabilities = nil
+	pc.mu.Unlock()
+
+	f := filepath.Join(t.TempDir(), "should-not-push.txt")
+	_ = os.WriteFile(f, []byte("skip-me"), 0o644)
+	// Populate BOTH files and text (like macOS Finder) and verify legacy peer falls back to text!
+	_ = mClip.WriteFiles([]string{f})
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeRight, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool { return m.Status().ActiveFocus == "legacy" }, "focus legacy")
+	time.Sleep(100 * time.Millisecond)
+	if files, _ := sClip.ReadFiles(); len(files) != 0 {
+		t.Fatalf("expected no file push to legacy peer, got %v", files)
+	}
+	_ = m.FocusPeer("local")
+	_ = mClip.WriteText("fallback-text")
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeRight, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool {
+		txt, _ := sClip.ReadText()
+		return txt == "fallback-text"
+	}, "legacy peer text fallback")
 }

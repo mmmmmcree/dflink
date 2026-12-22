@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"dflink/internal/config"
 	"dflink/internal/crypto"
 	"dflink/internal/discovery"
+	"dflink/internal/filexfer"
 	"dflink/internal/ipc"
 	"dflink/internal/kvm"
 	"dflink/internal/proto"
@@ -30,6 +32,7 @@ const (
 	maxPreAuthConns   = 32
 	maxPreAuthPayload = 16 << 10 // 16 KiB cap for HELLO / PAIR_REQ
 	maxPairFailures   = 5
+	maxFileXferConns  = 4
 )
 
 // Options configures a Slave Agent (supports injecting mocks for testing).
@@ -62,6 +65,7 @@ type StatusSnapshot struct {
 	Elevated         *bool                  `json:"elevated,omitempty"`
 	System           *bool                  `json:"system,omitempty"`
 	InputError       string                 `json:"input_error,omitempty"`
+	ClipStatus       string                 `json:"clip_status,omitempty"`
 	MasterConnected  bool                   `json:"master_connected"`
 	ConnectedMaster  string                 `json:"connected_master,omitempty"`
 	RemoteControlled bool                   `json:"remote_controlled,omitempty"`
@@ -91,17 +95,24 @@ type Agent struct {
 	activeSess       *tunnel.Session
 	activeMasterID   string
 	activeEnterSeq   uint64
+	masterCaps       []string
 	remoteControlled bool
 	inputReady       bool
-	inputErr       string
-	closed         bool
+	inputErr         string
+	lastClipSig      string
+	lastClipPaths    []string
+	clipNote         string
+	closed           bool
 
 	resetMu          sync.Mutex
 	leaveInFlight    atomic.Bool
 	clipSyncInFlight atomic.Bool
 	preAuthSem       chan struct{}
-	closedCh      chan struct{}
-	closeOnce     sync.Once
+	fileXferSem      chan struct{}
+	clipCache        *filexfer.ClipCache
+	clipOffers       *filexfer.OfferStore
+	closedCh         chan struct{}
+	closeOnce        sync.Once
 
 	injector  kvm.Injector
 	inputQ    *slaveInputQueue
@@ -147,8 +158,11 @@ func New(opts Options) (*Agent, error) {
 		cfg:        cfg,
 		injector:   inj,
 		clipboard:  clip,
-		preAuthSem: make(chan struct{}, maxPreAuthConns),
-		closedCh:   make(chan struct{}),
+		preAuthSem:  make(chan struct{}, maxPreAuthConns),
+		fileXferSem: make(chan struct{}, maxFileXferConns),
+		clipCache:   filexfer.NewClipCache(config.ClipCacheDir(cfgDir)),
+		clipOffers:  filexfer.NewOfferStore(),
+		closedCh:    make(chan struct{}),
 	}, nil
 }
 
@@ -285,6 +299,9 @@ func (a *Agent) Start(ctx context.Context) error {
 
 	a.inputQ = newSlaveInputQueue(a.injector)
 	a.inputQ.Start(ctx)
+	if a.clipCache != nil {
+		go a.clipCache.Prune()
+	}
 
 	go a.acceptMasters(ctx)
 	go func() {
@@ -392,6 +409,7 @@ func (a *Agent) Status() StatusSnapshot {
 		Elevated:        elev,
 		System:          sys,
 		InputError:      inputErr,
+		ClipStatus:      a.clipNote,
 		MasterConnected:  a.activeSess != nil && !a.activeSess.IsClosed(),
 		ConnectedMaster:  a.activeMasterID,
 		RemoteControlled: a.remoteControlled,
@@ -494,12 +512,69 @@ func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 		if clipSync && a.clipSyncInFlight.CompareAndSwap(false, true) {
 			go func(s *tunnel.Session) {
 				defer a.clipSyncInFlight.Store(false)
-				if text, err := a.clipboard.ReadText(); err == nil && text != "" {
-					_ = s.SendClipboard(text)
-				}
+				a.syncClipboardToMaster(s)
 			}(sess)
 		}
 	}()
+}
+
+func (a *Agent) setClipNote(note string) {
+	a.mu.Lock()
+	a.clipNote = note
+	a.mu.Unlock()
+}
+
+func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
+	a.mu.Lock()
+	masterID := a.activeMasterID
+	caps := append([]string(nil), a.masterCaps...)
+	lastPaths := append([]string(nil), a.lastClipPaths...)
+	lastSig := a.lastClipSig
+	maxBytes := a.cfg.EffectiveClipFileMaxBytes()
+	maxFiles := a.cfg.EffectiveClipFileMaxFiles()
+	a.mu.Unlock()
+
+	if fc, ok := a.clipboard.(kvm.FileClipboard); ok && proto.HasCapability(caps, proto.CapFileTransfer) && maxBytes > 0 {
+		files, err := fc.ReadFiles()
+		if err == nil && len(files) > 0 {
+			if filexfer.EqualPathSets(files, lastPaths) {
+				return
+			}
+			plan, perr := filexfer.BuildPlan(files, filexfer.PlanLimits{MaxBytes: maxBytes, MaxEntries: maxFiles})
+			if perr != nil {
+				note := fmt.Sprintf("clipboard files skipped (%v); use `dflink cp`", perr)
+				a.setClipNote(note)
+				a.logger.Printf("%s", note)
+				return
+			}
+			if plan.Signature == lastSig {
+				return
+			}
+			tid := a.clipOffers.Create(masterID, files, plan)
+			a.mu.Lock()
+			a.lastClipSig = plan.Signature
+			a.lastClipPaths = append([]string(nil), files...)
+			a.clipNote = ""
+			a.mu.Unlock()
+			a.logger.Printf("offering %d clipboard file(s) (%d bytes) to master", plan.FileCount, plan.TotalBytes)
+			_ = sess.SendClipFilesOffer(proto.ClipFilesOfferMsg{
+				TransferID: tid,
+				Signature:  plan.Signature,
+				FileCount:  plan.FileCount,
+				TotalBytes: plan.TotalBytes,
+				TopNames:   plan.TopNames,
+			})
+			return
+		}
+	}
+
+	if text, err := a.clipboard.ReadText(); err == nil && text != "" {
+		a.mu.Lock()
+		a.lastClipPaths = nil
+		a.lastClipSig = ""
+		a.mu.Unlock()
+		_ = sess.SendClipboard(text)
+	}
 }
 
 func (a *Agent) acceptMasters(ctx context.Context) {
@@ -561,8 +636,186 @@ func (a *Agent) handleMasterConn(ctx context.Context, rawConn net.Conn) {
 		a.handlePairing(tc, pubB64, nodeID, fp, payload)
 	case proto.FrameHello:
 		a.handleTrustedSession(ctx, tc, nodeID, fp, payload)
+	case proto.FrameFileTransferReq:
+		a.handleFileTransfer(ctx, tc, nodeID, fp, payload)
 	default:
 		_ = tc.Close()
+	}
+}
+
+func (a *Agent) handleFileTransfer(ctx context.Context, tc *tls.Conn, masterNodeID, masterFP string, payload []byte) {
+	defer tc.Close()
+	sendAck := func(ack proto.FileTransferAckMsg) {
+		_ = tc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_ = proto.WriteJSON(tc, proto.FrameFileTransferAck, ack)
+	}
+
+	a.mu.Lock()
+	trusted, ok := a.cfg.FindTrustedMasterByFingerprint(masterFP)
+	clipSync := a.cfg.ClipboardSync
+	maxBytes := a.cfg.EffectiveClipFileMaxBytes()
+	maxFiles := a.cfg.EffectiveClipFileMaxFiles()
+	a.mu.Unlock()
+	if !ok {
+		a.logger.Printf("rejected untrusted file transfer from %s (%s)", masterFP, tc.RemoteAddr())
+		sendAck(proto.FileTransferAckMsg{OK: false, Error: "untrusted master"})
+		return
+	}
+
+	var req proto.FileTransferReqMsg
+	if err := proto.UnmarshalJSON(payload, &req); err != nil {
+		sendAck(proto.FileTransferAckMsg{OK: false, Error: "invalid file transfer request"})
+		return
+	}
+	if req.Version != proto.ProtocolVersion {
+		sendAck(proto.FileTransferAckMsg{
+			OK:    false,
+			Error: fmt.Sprintf("protocol version mismatch (master=%d slave=%d)", req.Version, proto.ProtocolVersion),
+		})
+		return
+	}
+
+	select {
+	case a.fileXferSem <- struct{}{}:
+		defer func() { <-a.fileXferSem }()
+	default:
+		sendAck(proto.FileTransferAckMsg{OK: false, Error: "too many concurrent file transfers on slave"})
+		return
+	}
+
+	_ = tc.SetDeadline(time.Time{})
+
+	switch req.Mode {
+	case proto.FileTransferModeClipPush:
+		if !clipSync || maxBytes <= 0 {
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: "clipboard file sync disabled on slave"})
+			return
+		}
+		if req.TotalBytes > maxBytes {
+			note := fmt.Sprintf("clipboard files skipped (%d bytes > limit %d); use `dflink cp`", req.TotalBytes, maxBytes)
+			a.setClipNote(note)
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: note})
+			return
+		}
+		if req.FileCount > maxFiles {
+			note := fmt.Sprintf("clipboard files skipped (%d files > limit %d); use `dflink cp`", req.FileCount, maxFiles)
+			a.setClipNote(note)
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: note})
+			return
+		}
+		fc, ok := a.clipboard.(kvm.FileClipboard)
+		if !ok {
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: "slave clipboard does not support file lists"})
+			return
+		}
+		batchDir, err := a.clipCache.PrepareBatchDir()
+		if err != nil {
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: err.Error()})
+			return
+		}
+		sendAck(proto.FileTransferAckMsg{OK: true})
+		limits := filexfer.PlanLimits{MaxBytes: maxBytes, MaxEntries: maxFiles}
+		res, err := filexfer.ReceivePlan(ctx, tc, batchDir, limits, "", nil)
+		if err != nil {
+			_ = os.RemoveAll(batchDir)
+			note := fmt.Sprintf("clipboard file receive failed: %v", err)
+			a.setClipNote(note)
+			a.logger.Printf("%s", note)
+			return
+		}
+		if len(res.StagedTopPaths) > 0 {
+			if err := fc.WriteFiles(res.StagedTopPaths); err != nil {
+				note := fmt.Sprintf("clipboard write files failed: %v", err)
+				a.setClipNote(note)
+				a.logger.Printf("%s", note)
+				return
+			}
+			a.mu.Lock()
+			a.lastClipSig = req.Signature
+			a.lastClipPaths = append([]string(nil), res.StagedTopPaths...)
+			a.clipNote = ""
+			a.mu.Unlock()
+		}
+		a.clipCache.Prune()
+		a.logger.Printf("received %d clipboard file(s) (%d bytes) from master %q", res.FileCount, res.TotalBytes, trusted.Name)
+
+	case proto.FileTransferModeClipPull:
+		off, found := a.clipOffers.Lookup(req.TransferID, trusted.NodeID)
+		if !found {
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: "clipboard transfer offer not found or expired"})
+			return
+		}
+		sendAck(proto.FileTransferAckMsg{
+			OK:         true,
+			FileCount:  off.Plan.FileCount,
+			TotalBytes: off.Plan.TotalBytes,
+			SingleFile: off.Plan.SingleFile,
+			RootName:   off.Plan.RootName,
+		})
+		if err := filexfer.SendPlan(ctx, tc, off.Plan, nil); err != nil {
+			a.logger.Printf("clip_pull send failed (master=%s): %v", masterNodeID, err)
+			return
+		}
+		a.logger.Printf("sent %d clipboard file(s) (%d bytes) to master %q", off.Plan.FileCount, off.Plan.TotalBytes, trusted.Name)
+
+	case proto.FileTransferModeCPPush:
+		resolved, err := filexfer.ResolveSlavePath(a.configDir, req.RemotePath)
+		if err != nil {
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: err.Error()})
+			return
+		}
+		trailingSep := filexfer.HasTrailingSep(req.RemotePath)
+		info, statErr := os.Stat(resolved)
+		destRoot := resolved
+		singleFileDest := ""
+		if req.SingleFile {
+			if (statErr == nil && info.IsDir()) || trailingSep || strings.TrimSpace(req.RemotePath) == "" || strings.TrimSpace(req.RemotePath) == "." {
+				destRoot = resolved
+			} else {
+				singleFileDest = resolved
+				destRoot = filepath.Dir(resolved)
+			}
+		} else {
+			if statErr == nil && !info.IsDir() {
+				sendAck(proto.FileTransferAckMsg{OK: false, Error: fmt.Sprintf("destination %q is a file, cannot receive directory/multiple items", resolved)})
+				return
+			}
+			destRoot = resolved
+		}
+		sendAck(proto.FileTransferAckMsg{OK: true})
+		res, err := filexfer.ReceivePlan(ctx, tc, destRoot, filexfer.PlanLimits{}, singleFileDest, nil)
+		if err != nil {
+			a.logger.Printf("cp_push receive failed (%s): %v", resolved, err)
+			return
+		}
+		a.logger.Printf("cp_push received %d file(s) (%d bytes) -> %s", res.FileCount, res.TotalBytes, resolved)
+
+	case proto.FileTransferModeCPPull:
+		resolved, err := filexfer.ResolveSlavePath(a.configDir, req.RemotePath)
+		if err != nil {
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: err.Error()})
+			return
+		}
+		plan, err := filexfer.BuildPlan([]string{resolved}, filexfer.PlanLimits{})
+		if err != nil {
+			sendAck(proto.FileTransferAckMsg{OK: false, Error: err.Error()})
+			return
+		}
+		sendAck(proto.FileTransferAckMsg{
+			OK:         true,
+			FileCount:  plan.FileCount,
+			TotalBytes: plan.TotalBytes,
+			SingleFile: plan.SingleFile,
+			RootName:   plan.RootName,
+		})
+		if err := filexfer.SendPlan(ctx, tc, plan, nil); err != nil {
+			a.logger.Printf("cp_pull send failed (%s): %v", resolved, err)
+			return
+		}
+		a.logger.Printf("cp_pull sent %d file(s) (%d bytes) <- %s", plan.FileCount, plan.TotalBytes, resolved)
+
+	default:
+		sendAck(proto.FileTransferAckMsg{OK: false, Error: fmt.Sprintf("unknown transfer mode %q", req.Mode)})
 	}
 }
 
@@ -712,6 +965,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		InputReady:   a.isInputReady(),
 		Elevated:     elev,
 		System:       sys,
+		Capabilities: []string{proto.CapFileTransfer},
 	}
 	if resetErr != nil {
 		ack.ErrorMessage = resetErr.Error()
@@ -785,6 +1039,11 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		},
 		OnClipboard: func(text string) {
 			if clipSync {
+				a.mu.Lock()
+				a.lastClipSig = ""
+				a.lastClipPaths = nil
+				a.clipNote = ""
+				a.mu.Unlock()
 				_ = a.clipboard.WriteText(text)
 			}
 		},
@@ -820,6 +1079,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	prevSess := a.activeSess
 	a.activeSess = sess
 	a.activeMasterID = trusted.NodeID
+	a.masterCaps = append([]string(nil), hello.Capabilities...)
 	a.remoteControlled = false
 	a.mu.Unlock()
 
@@ -879,6 +1139,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		a.activeSess = nil
 		a.activeMasterID = ""
 		a.activeEnterSeq = 0
+		a.masterCaps = nil
 		a.remoteControlled = false
 	}
 	a.mu.Unlock()

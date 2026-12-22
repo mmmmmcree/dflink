@@ -12,10 +12,12 @@ import (
 )
 
 const (
-	DefaultControlPort   = 24801
-	DefaultDiscoveryPort = 24802
-	DefaultMasterIPCPort = 24809
-	DefaultSlaveIPCPort  = 24810
+	DefaultControlPort      = 24801
+	DefaultDiscoveryPort    = 24802
+	DefaultMasterIPCPort    = 24809
+	DefaultSlaveIPCPort     = 24810
+	DefaultClipFileMaxMB    = 512
+	DefaultClipFileMaxFiles = 2000
 )
 
 // PeerRecord stores a paired slave machine on the master side.
@@ -111,13 +113,34 @@ func NormalizePeerCoords(p *PeerRecord) {
 
 // MasterConfig holds persistent master configuration.
 type MasterConfig struct {
-	Name          string       `json:"name"`
-	ControlPort   int          `json:"control_port"`
-	DiscoveryPort int          `json:"discovery_port"`
-	IPCPort       int          `json:"ipc_port"`
-	AutoReconnect bool         `json:"auto_reconnect"`
-	ClipboardSync bool         `json:"clipboard_sync"`
-	Peers         []PeerRecord `json:"peers"`
+	Name             string       `json:"name"`
+	ControlPort      int          `json:"control_port"`
+	DiscoveryPort    int          `json:"discovery_port"`
+	IPCPort          int          `json:"ipc_port"`
+	AutoReconnect    bool         `json:"auto_reconnect"`
+	ClipboardSync    bool         `json:"clipboard_sync"`
+	ClipFileMaxMB    int          `json:"clip_file_max_mb,omitempty"`    // 0 = default 512 MiB, <0 = disabled
+	ClipFileMaxFiles int          `json:"clip_file_max_files,omitempty"` // 0 = default 2000
+	Peers            []PeerRecord `json:"peers"`
+}
+
+// EffectiveClipFileMaxBytes returns the automatic clipboard file transfer size cap in bytes (0 = disabled).
+func (c *MasterConfig) EffectiveClipFileMaxBytes() int64 {
+	if c == nil || !c.ClipboardSync || c.ClipFileMaxMB < 0 {
+		return 0
+	}
+	if c.ClipFileMaxMB == 0 {
+		return int64(DefaultClipFileMaxMB) << 20
+	}
+	return int64(c.ClipFileMaxMB) << 20
+}
+
+// EffectiveClipFileMaxFiles returns the automatic clipboard file count cap.
+func (c *MasterConfig) EffectiveClipFileMaxFiles() int {
+	if c == nil || c.ClipFileMaxFiles <= 0 {
+		return DefaultClipFileMaxFiles
+	}
+	return c.ClipFileMaxFiles
 }
 
 // TrustedMaster stores a paired master machine on the slave side.
@@ -131,14 +154,35 @@ type TrustedMaster struct {
 
 // SlaveConfig holds persistent slave configuration.
 type SlaveConfig struct {
-	Name           string          `json:"name"`
-	ListenAddr     string          `json:"listen_addr"`
-	DiscoveryPort  int             `json:"discovery_port"`
-	IPCPort        int             `json:"ipc_port"`
-	ClipboardSync  bool            `json:"clipboard_sync"`
-	ScreenWidth    int             `json:"screen_width,omitempty"`  // 0 = auto detect
-	ScreenHeight   int             `json:"screen_height,omitempty"` // 0 = auto detect
-	TrustedMasters []TrustedMaster `json:"trusted_masters"`
+	Name             string          `json:"name"`
+	ListenAddr       string          `json:"listen_addr"`
+	DiscoveryPort    int             `json:"discovery_port"`
+	IPCPort          int             `json:"ipc_port"`
+	ClipboardSync    bool            `json:"clipboard_sync"`
+	ClipFileMaxMB    int             `json:"clip_file_max_mb,omitempty"`    // 0 = default 512 MiB, <0 = disabled
+	ClipFileMaxFiles int             `json:"clip_file_max_files,omitempty"` // 0 = default 2000
+	ScreenWidth      int             `json:"screen_width,omitempty"`        // 0 = auto detect
+	ScreenHeight     int             `json:"screen_height,omitempty"`       // 0 = auto detect
+	TrustedMasters   []TrustedMaster `json:"trusted_masters"`
+}
+
+// EffectiveClipFileMaxBytes returns the automatic clipboard file transfer size cap in bytes (0 = disabled).
+func (c *SlaveConfig) EffectiveClipFileMaxBytes() int64 {
+	if c == nil || !c.ClipboardSync || c.ClipFileMaxMB < 0 {
+		return 0
+	}
+	if c.ClipFileMaxMB == 0 {
+		return int64(DefaultClipFileMaxMB) << 20
+	}
+	return int64(c.ClipFileMaxMB) << 20
+}
+
+// EffectiveClipFileMaxFiles returns the automatic clipboard file count cap.
+func (c *SlaveConfig) EffectiveClipFileMaxFiles() int {
+	if c == nil || c.ClipFileMaxFiles <= 0 {
+		return DefaultClipFileMaxFiles
+	}
+	return c.ClipFileMaxFiles
 }
 
 func defaultHostName() string {
