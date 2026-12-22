@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -55,19 +56,27 @@ type Router struct {
 	clipCancel         context.CancelFunc
 	lastLocalClipPaths []string
 	lastLocalClipSig   string
+	lastLocalClipText  string
 	syncedPeerSigs     map[string]string
+	syncedPeerTexts    map[string]string
 	clipNote           string
+
+	clipWriteMu        sync.Mutex
+	pendingClipText    string
+	hasPendingClipText bool
+	clipWriteRunning   bool
 }
 
 func newRouter(d *Daemon, cap kvm.Capturer, clip kvm.Clipboard) *Router {
 	return &Router{
-		daemon:         d,
-		capturer:       cap,
-		clipboard:      clip,
-		pendingRelease: make(map[string]chan struct{}),
-		sendNotify:     make(chan struct{}, 1),
-		stopCh:         make(chan struct{}),
-		syncedPeerSigs: make(map[string]string),
+		daemon:          d,
+		capturer:        cap,
+		clipboard:       clip,
+		pendingRelease:  make(map[string]chan struct{}),
+		sendNotify:      make(chan struct{}, 1),
+		stopCh:          make(chan struct{}),
+		syncedPeerSigs:  make(map[string]string),
+		syncedPeerTexts: make(map[string]string),
 	}
 }
 
@@ -135,6 +144,9 @@ func (r *Router) stop() {
 	r.stopOnce.Do(func() { close(r.stopCh) })
 	if r.capturer != nil {
 		_ = r.capturer.Stop()
+	}
+	if c, ok := r.clipboard.(io.Closer); ok {
+		_ = c.Close()
 	}
 }
 
@@ -455,6 +467,36 @@ func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64)
 	return nil
 }
 
+func (r *Router) enqueueClipboardWriteText(text string) {
+	r.clipWriteMu.Lock()
+	r.pendingClipText = text
+	r.hasPendingClipText = true
+	if r.clipWriteRunning {
+		r.clipWriteMu.Unlock()
+		return
+	}
+	r.clipWriteRunning = true
+	r.clipWriteMu.Unlock()
+
+	go func() {
+		for {
+			r.clipWriteMu.Lock()
+			if !r.hasPendingClipText {
+				r.clipWriteRunning = false
+				r.clipWriteMu.Unlock()
+				return
+			}
+			t := r.pendingClipText
+			r.pendingClipText = ""
+			r.hasPendingClipText = false
+			r.clipWriteMu.Unlock()
+			if err := r.clipboard.WriteText(t); err != nil {
+				r.daemon.logger.Printf("clipboard write text failed: %v", err)
+			}
+		}
+	}()
+}
+
 func (r *Router) syncClipboardToPeer(peerID string, sess *tunnel.Session) {
 	if !r.daemon.clipboardSyncEnabled() || r.clipboard == nil || sess == nil || sess.IsClosed() {
 		return
@@ -528,6 +570,8 @@ func (r *Router) syncClipboardToPeer(peerID string, sess *tunnel.Session) {
 				r.syncedPeerSigs = make(map[string]string)
 			}
 			r.syncedPeerSigs[peerID] = plan.Signature
+			delete(r.syncedPeerTexts, peerID)
+			r.lastLocalClipText = ""
 			r.clipNote = ""
 			r.clipMu.Unlock()
 			r.daemon.logger.Printf("synced %d clipboard file(s) (%d bytes) -> peer %s", plan.FileCount, plan.TotalBytes, peerID)
@@ -537,11 +581,22 @@ func (r *Router) syncClipboardToPeer(peerID string, sess *tunnel.Session) {
 
 	if text, err := r.clipboard.ReadText(); err == nil && text != "" {
 		r.clipMu.Lock()
-		r.lastLocalClipPaths = nil
-		r.lastLocalClipSig = ""
-		r.syncedPeerSigs = make(map[string]string)
-		r.clipNote = ""
+		if r.syncedPeerTexts == nil {
+			r.syncedPeerTexts = make(map[string]string)
+		}
+		alreadySent := r.syncedPeerTexts[peerID] == text && len(r.lastLocalClipPaths) == 0
+		if !alreadySent {
+			r.lastLocalClipPaths = nil
+			r.lastLocalClipSig = ""
+			r.lastLocalClipText = text
+			r.syncedPeerSigs = make(map[string]string)
+			r.syncedPeerTexts[peerID] = text
+			r.clipNote = ""
+		}
 		r.clipMu.Unlock()
+		if alreadySent {
+			return
+		}
 		_ = sess.SendClipboard(text)
 	}
 }
@@ -697,12 +752,19 @@ func (r *Router) onPeerClipboard(fromPeerID string, text string) {
 		return
 	}
 	r.clipMu.Lock()
+	if r.lastLocalClipText == text && r.syncedPeerTexts[fromPeerID] == text && len(r.lastLocalClipPaths) == 0 {
+		r.clipMu.Unlock()
+		return
+	}
 	r.lastLocalClipPaths = nil
 	r.lastLocalClipSig = ""
+	r.lastLocalClipText = text
 	r.syncedPeerSigs = make(map[string]string)
+	r.syncedPeerTexts = map[string]string{fromPeerID: text}
 	r.clipNote = ""
 	r.clipMu.Unlock()
-	_ = r.clipboard.WriteText(text)
+	// Write asynchronously so the tunnel read loop never blocks on clipboard I/O.
+	r.enqueueClipboardWriteText(text)
 
 	// Relay text clipboard directly when sliding from Slave A -> Slave B.
 	r.mu.Lock()
@@ -711,9 +773,15 @@ func (r *Router) onPeerClipboard(fromPeerID string, text string) {
 	if activeID != "" && activeID != fromPeerID {
 		if pc := r.daemon.getController(activeID); pc != nil {
 			if sess := pc.activeSession(); sess != nil && !sess.IsClosed() {
-				go func(s *tunnel.Session, t string) {
+				go func(s *tunnel.Session, pid, t string) {
+					r.clipMu.Lock()
+					if r.syncedPeerTexts == nil {
+						r.syncedPeerTexts = make(map[string]string)
+					}
+					r.syncedPeerTexts[pid] = t
+					r.clipMu.Unlock()
 					_ = s.SendClipboard(t)
-				}(sess, text)
+				}(sess, activeID, text)
 			}
 		}
 	}
@@ -799,7 +867,9 @@ func (r *Router) onPeerClipFilesOffer(fromPeerID string, msg proto.ClipFilesOffe
 			r.clipMu.Lock()
 			r.lastLocalClipPaths = append([]string(nil), res.DestPaths...)
 			r.lastLocalClipSig = msg.Signature
+			r.lastLocalClipText = ""
 			r.syncedPeerSigs = map[string]string{fromPeerID: msg.Signature}
+			r.syncedPeerTexts = make(map[string]string)
 			r.clipNote = ""
 			r.clipMu.Unlock()
 		}
@@ -821,6 +891,10 @@ func (r *Router) onPeerClipFilesOffer(fromPeerID string, msg proto.ClipFilesOffe
 }
 
 func (r *Router) onPeerDisconnected(peerID string) {
+	r.clipMu.Lock()
+	delete(r.syncedPeerSigs, peerID)
+	delete(r.syncedPeerTexts, peerID)
+	r.clipMu.Unlock()
 	r.mu.Lock()
 	active := r.activePeerID == peerID
 	r.mu.Unlock()

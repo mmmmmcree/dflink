@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1429,5 +1430,94 @@ func TestHotkeyReturnSyncsSlaveClipboardFiles(t *testing.T) {
 	got, err := os.ReadFile(files[0])
 	if err != nil || string(got) != "from-hotkey-return" {
 		t.Fatalf("content mismatch: err=%v body=%q", err, got)
+	}
+}
+
+type slowCountingClipboard struct {
+	kvm.MockClipboard
+	writes atomic.Int32
+	delay  time.Duration
+}
+
+func (c *slowCountingClipboard) WriteText(text string) error {
+	c.writes.Add(1)
+	if c.delay > 0 {
+		time.Sleep(c.delay)
+	}
+	return c.MockClipboard.WriteText(text)
+}
+
+func TestClipboardTextDedupAndNonBlockingInput(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sDir := t.TempDir()
+	scfg, err := config.LoadSlaveConfig(sDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scfg.Name = "slave-slow-clip"
+	scfg.ListenAddr = "127.0.0.1:0"
+	if err := config.SaveSlaveConfig(sDir, scfg); err != nil {
+		t.Fatal(err)
+	}
+	inj := kvm.NewMockInjector(1920, 1080)
+	sClip := &slowCountingClipboard{delay: 300 * time.Millisecond}
+	s, err := slave.New(slave.Options{
+		ConfigDir:           sDir,
+		DisableIPC:          true,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		PingInterval:        100 * time.Millisecond,
+		PongTimeout:         2 * time.Second,
+		Logger:              log.New(io.Discard, "", 0),
+		Injector:            inj,
+		Clipboard:           sClip,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, mClip := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	tok := s.StartPairingWindow(2 * time.Minute).Token
+	if _, err := m.Pair(ctx, tok, s.ControlAddr(), "left", "pc1", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Slow WriteText (300ms) on Slave MUST NOT block FrameInput arriving right after FrameEnter.
+	_ = mClip.WriteText("same-text")
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeLeft, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool { return m.Status().ActiveFocus == "pc1" }, "focus pc1")
+	start := time.Now()
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyA, Down: true}})
+	waitForCondition(t, 200*time.Millisecond, func() bool { return len(inj.Events()) == 1 }, "input delivered while WriteText is sleeping")
+	if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+		t.Fatalf("input was blocked by WriteText: elapsed=%s", elapsed)
+	}
+	// Wait for the initial WriteText to finish.
+	waitForCondition(t, 2*time.Second, func() bool {
+		txt, _ := sClip.ReadText()
+		return txt == "same-text" && sClip.writes.Load() == 1
+	}, "initial clipboard write completed")
+
+	// 2. Repeatedly crossing back and forth with unchanged text must NOT trigger additional WriteText calls.
+	for i := 0; i < 3; i++ {
+		waitForCondition(t, 2*time.Second, func() bool { return s.Status().RemoteControlled }, "slave received enter")
+		inj.TriggerLeave(kvm.EdgeRight, 0.5)
+		waitForCondition(t, 2*time.Second, func() bool { return m.Status().ActiveFocus == "local" }, "returned local")
+		mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeLeft, NormPos: 0.5})
+		waitForCondition(t, 2*time.Second, func() bool { return m.Status().ActiveFocus == "pc1" }, "entered pc1 again")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := sClip.writes.Load(); got != 1 {
+		t.Fatalf("expected unchanged text clipboard to write only once, got %d writes", got)
 	}
 }

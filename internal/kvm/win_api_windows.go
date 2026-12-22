@@ -57,6 +57,7 @@ var (
 	procEmptyClipboard                = modUser32.NewProc("EmptyClipboard")
 	procGetClipboardData           = modUser32.NewProc("GetClipboardData")
 	procSetClipboardData           = modUser32.NewProc("SetClipboardData")
+	procGetClipboardSequenceNumber = modUser32.NewProc("GetClipboardSequenceNumber")
 	procIsClipboardFormatAvailable = modUser32.NewProc("IsClipboardFormatAvailable")
 	procRegisterClipboardFormatW   = modUser32.NewProc("RegisterClipboardFormatW")
 

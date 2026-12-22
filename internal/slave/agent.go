@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -100,9 +101,15 @@ type Agent struct {
 	inputReady       bool
 	inputErr         string
 	lastClipSig      string
+	lastClipText     string
 	lastClipPaths    []string
 	clipNote         string
 	closed           bool
+
+	clipWriteMu        sync.Mutex
+	pendingClipText    string
+	hasPendingClipText bool
+	clipWriteRunning   bool
 
 	resetMu          sync.Mutex
 	leaveInFlight    atomic.Bool
@@ -354,6 +361,9 @@ func (a *Agent) Close() {
 			a.inputQ.Close()
 		}
 		_ = a.injector.Stop()
+		if c, ok := a.clipboard.(io.Closer); ok {
+			_ = c.Close()
+		}
 	})
 }
 
@@ -530,12 +540,43 @@ func (a *Agent) getClipNote() string {
 	return a.clipNote
 }
 
+func (a *Agent) enqueueClipboardWriteText(text string) {
+	a.clipWriteMu.Lock()
+	a.pendingClipText = text
+	a.hasPendingClipText = true
+	if a.clipWriteRunning {
+		a.clipWriteMu.Unlock()
+		return
+	}
+	a.clipWriteRunning = true
+	a.clipWriteMu.Unlock()
+
+	go func() {
+		for {
+			a.clipWriteMu.Lock()
+			if !a.hasPendingClipText {
+				a.clipWriteRunning = false
+				a.clipWriteMu.Unlock()
+				return
+			}
+			t := a.pendingClipText
+			a.pendingClipText = ""
+			a.hasPendingClipText = false
+			a.clipWriteMu.Unlock()
+			if err := a.clipboard.WriteText(t); err != nil {
+				a.logger.Printf("clipboard write text failed: %v", err)
+			}
+		}
+	}()
+}
+
 func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 	a.mu.Lock()
 	masterID := a.activeMasterID
 	caps := append([]string(nil), a.masterCaps...)
 	lastPaths := append([]string(nil), a.lastClipPaths...)
 	lastSig := a.lastClipSig
+	lastText := a.lastClipText
 	maxBytes := a.cfg.EffectiveClipFileMaxBytes()
 	maxFiles := a.cfg.EffectiveClipFileMaxFiles()
 	a.mu.Unlock()
@@ -566,6 +607,7 @@ func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 			a.mu.Lock()
 			a.lastClipSig = plan.Signature
 			a.lastClipPaths = append([]string(nil), files...)
+			a.lastClipText = ""
 			a.clipNote = ""
 			a.mu.Unlock()
 			a.logger.Printf("offering %d clipboard file(s) (%d bytes) to master", plan.FileCount, plan.TotalBytes)
@@ -585,9 +627,13 @@ func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 		a.setClipNote(note)
 		a.logger.Printf("%s", note)
 	} else if text != "" {
+		if text == lastText && len(lastPaths) == 0 {
+			return
+		}
 		a.mu.Lock()
 		a.lastClipPaths = nil
 		a.lastClipSig = ""
+		a.lastClipText = text
 		a.clipNote = ""
 		a.mu.Unlock()
 		a.logger.Printf("synced clipboard text (%d bytes) to master", len(text))
@@ -751,6 +797,7 @@ func (a *Agent) handleFileTransfer(ctx context.Context, tc *tls.Conn, masterNode
 			a.mu.Lock()
 			a.lastClipSig = req.Signature
 			a.lastClipPaths = append([]string(nil), res.StagedTopPaths...)
+			a.lastClipText = ""
 			a.clipNote = ""
 			a.mu.Unlock()
 		}
@@ -1065,14 +1112,21 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			}
 		},
 		OnClipboard: func(text string) {
-			if clipSync {
-				a.mu.Lock()
-				a.lastClipSig = ""
-				a.lastClipPaths = nil
-				a.clipNote = ""
-				a.mu.Unlock()
-				_ = a.clipboard.WriteText(text)
+			if !clipSync {
+				return
 			}
+			a.mu.Lock()
+			if text == a.lastClipText && len(a.lastClipPaths) == 0 {
+				a.mu.Unlock()
+				return
+			}
+			a.lastClipSig = ""
+			a.lastClipPaths = nil
+			a.lastClipText = text
+			a.clipNote = ""
+			a.mu.Unlock()
+			// Write asynchronously so the tunnel read loop never blocks on clipboard I/O or helper RPC.
+			a.enqueueClipboardWriteText(text)
 		},
 		OnCmdReset: func(msg proto.CmdResetMsg) proto.CmdResultMsg {
 			a.logger.Printf("received CMD_RESET (hard=%v)", msg.Hard)
@@ -1107,6 +1161,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	a.activeSess = sess
 	a.activeMasterID = trusted.NodeID
 	a.masterCaps = append([]string(nil), hello.Capabilities...)
+	a.lastClipText = ""
 	a.remoteControlled = false
 	a.mu.Unlock()
 
@@ -1173,6 +1228,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		a.activeMasterID = ""
 		a.activeEnterSeq = 0
 		a.masterCaps = nil
+		a.lastClipText = ""
 		a.remoteControlled = false
 	}
 	a.mu.Unlock()

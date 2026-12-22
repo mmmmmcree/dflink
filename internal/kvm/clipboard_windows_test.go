@@ -129,3 +129,21 @@ func TestWinClipWorkerPumpsMessages(t *testing.T) {
 		t.Fatalf("clipboard owner HWND 0x%x is hung (did not respond to WM_NULL): %v", hwnd, err)
 	}
 }
+
+func TestWinClipAuthPayloadAndSeqProc(t *testing.T) {
+	if err := procGetClipboardSequenceNumber.Find(); err != nil {
+		t.Fatalf("GetClipboardSequenceNumber not found: %v", err)
+	}
+	orig := winClipAuthPayload{Port: 54321, Token: "abcdef0123456789"}
+	raw, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var got winClipAuthPayload
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if got != orig {
+		t.Fatalf("auth payload mismatch: got=%+v want=%+v", got, orig)
+	}
+}
