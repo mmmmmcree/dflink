@@ -28,8 +28,10 @@ var (
 	procCallNextHookEx                = modUser32.NewProc("CallNextHookEx")
 	procGetMessageW                   = modUser32.NewProc("GetMessageW")
 	procTranslateMessage              = modUser32.NewProc("TranslateMessage")
-	procDispatchMessageW              = modUser32.NewProc("DispatchMessageW")
-	procPostThreadMessageW            = modUser32.NewProc("PostThreadMessageW")
+	procDispatchMessageW            = modUser32.NewProc("DispatchMessageW")
+	procPostMessageW                = modUser32.NewProc("PostMessageW")
+	procPostThreadMessageW          = modUser32.NewProc("PostThreadMessageW")
+	procSendMessageTimeoutW         = modUser32.NewProc("SendMessageTimeoutW")
 	procGetCursorPos                  = modUser32.NewProc("GetCursorPos")
 	procSetCursorPos                  = modUser32.NewProc("SetCursorPos")
 	procSendInput                     = modUser32.NewProc("SendInput")
@@ -104,8 +106,10 @@ const (
 	whKeyboardLL = 13
 	whMouseLL    = 14
 
-	wmQuit        = 0x0012
-	wmInput       = 0x00FF
+	wmQuit           = 0x0012
+	wmInput          = 0x00FF
+	wmAppRunClipTask = 0x8001
+	smtoAbortIfHung  = 0x0002
 	wmKeyDown     = 0x0100
 	wmKeyUp       = 0x0101
 	wmSysKeyDown  = 0x0104

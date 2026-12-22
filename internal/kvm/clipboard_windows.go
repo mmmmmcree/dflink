@@ -29,20 +29,44 @@ type winClipTask struct {
 
 var (
 	winClipWorkerOnce sync.Once
-	winClipTaskCh     chan winClipTask
+	winClipQueueMu    sync.Mutex
+	winClipQueue      []winClipTask
+	winClipHWND       uintptr
+	winClipTID        uintptr
 )
 
+func drainWinClipTasks(hwnd uintptr) {
+	for {
+		winClipQueueMu.Lock()
+		if len(winClipQueue) == 0 {
+			winClipQueueMu.Unlock()
+			return
+		}
+		task := winClipQueue[0]
+		winClipQueue[0] = winClipTask{}
+		winClipQueue = winClipQueue[1:]
+		if len(winClipQueue) == 0 {
+			winClipQueue = nil
+		}
+		winClipQueueMu.Unlock()
+
+		task.fn(hwnd)
+		close(task.done)
+	}
+}
+
 // ensureWinClipWorker runs all Win32 clipboard operations on a single OS-locked thread
-// owning a hidden message-only HWND so OpenClipboard/GetClipboardData/CloseClipboard
-// always execute cleanly with a valid owner window.
-func ensureWinClipWorker() chan winClipTask {
+// owning a hidden message-only HWND while actively pumping Win32 messages via GetMessageW.
+// Without a message pump, Windows marks the clipboard owner HWND as hung and Shell Paste
+// (Explorer / OneCommander IContextMenu::InvokeCommand("paste")) fails with ERROR_TIMEOUT (0x800705B4).
+func ensureWinClipWorker() {
 	winClipWorkerOnce.Do(func() {
-		winClipTaskCh = make(chan winClipTask, 8)
 		ready := make(chan struct{})
 		go func() {
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
 
+			tid, _, _ := procGetCurrentThreadId.Call()
 			var hwnd uintptr
 			classPtr, _ := syscall.UTF16PtrFromString("STATIC")
 			emptyPtr, _ := syscall.UTF16PtrFromString("")
@@ -60,11 +84,25 @@ func ensureWinClipWorker() chan winClipTask {
 			); h != 0 {
 				hwnd = h
 			}
+
+			winClipQueueMu.Lock()
+			winClipHWND = hwnd
+			winClipTID = tid
+			winClipQueueMu.Unlock()
 			close(ready)
 
-			for task := range winClipTaskCh {
-				task.fn(hwnd)
-				close(task.done)
+			var msg winMsg
+			for {
+				r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+				if int32(r) <= 0 {
+					break
+				}
+				if msg.Message == wmAppRunClipTask {
+					drainWinClipTasks(hwnd)
+					continue
+				}
+				_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+				_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 			}
 			if hwnd != 0 {
 				_, _, _ = procDestroyWindow.Call(hwnd)
@@ -72,13 +110,22 @@ func ensureWinClipWorker() chan winClipTask {
 		}()
 		<-ready
 	})
-	return winClipTaskCh
 }
 
 func runOnWinClipThread(fn func(hwnd uintptr)) {
-	ch := ensureWinClipWorker()
+	ensureWinClipWorker()
 	done := make(chan struct{})
-	ch <- winClipTask{fn: fn, done: done}
+	winClipQueueMu.Lock()
+	winClipQueue = append(winClipQueue, winClipTask{fn: fn, done: done})
+	hwnd := winClipHWND
+	tid := winClipTID
+	winClipQueueMu.Unlock()
+
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmAppRunClipTask, 0, 0)
+	} else if tid != 0 {
+		_, _, _ = procPostThreadMessageW.Call(tid, wmAppRunClipTask, 0, 0)
+	}
 	<-done
 }
 

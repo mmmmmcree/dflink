@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"unsafe"
 )
 
 func TestDropFilesRoundTripAndEdgeCases(t *testing.T) {
@@ -111,5 +112,20 @@ func TestBuildShellIDListBytesAndRealPIDL(t *testing.T) {
 	rOff0 := int(binary.LittleEndian.Uint32(real[4:8]))
 	if real[rOff0] != 0 || real[rOff0+1] != 0 {
 		t.Fatalf("expected real empty root PIDL at off0=%d", rOff0)
+	}
+}
+
+func TestWinClipWorkerPumpsMessages(t *testing.T) {
+	var hwnd uintptr
+	runOnWinClipThread(func(h uintptr) {
+		hwnd = h
+	})
+	if hwnd == 0 {
+		t.Fatalf("expected non-zero hidden clipboard owner HWND")
+	}
+	var res uintptr
+	ret, _, err := procSendMessageTimeoutW.Call(hwnd, 0, 0, 0, smtoAbortIfHung, 500, uintptr(unsafe.Pointer(&res)))
+	if ret == 0 {
+		t.Fatalf("clipboard owner HWND 0x%x is hung (did not respond to WM_NULL): %v", hwnd, err)
 	}
 }
