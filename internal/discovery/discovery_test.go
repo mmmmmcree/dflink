@@ -154,3 +154,44 @@ func TestSignedDiscoveryAndPairDiscover(t *testing.T) {
 		t.Fatalf("expected replayed nonce packet to be ignored")
 	}
 }
+
+func TestBuildScanCandidatesIncludesHintSubnetFirst(t *testing.T) {
+	ifaces := []InterfaceInfo{
+		{
+			Name: "eth0",
+			IP:   net.ParseIP("30.19.39.37").To4(),
+			Mask: net.CIDRMask(24, 32),
+		},
+	}
+	hints := []string{"30.19.142.52", "127.0.0.1", "169.254.1.2"}
+	cands := buildScanCandidates(ifaces, hints, 24801)
+	if len(cands) != 254+253 {
+		t.Fatalf("expected 507 unique candidates (254 hint + 253 local), got %d", len(cands))
+	}
+	if cands[0] != "30.19.142.1:24801" {
+		t.Fatalf("expected first candidate 30.19.142.1:24801, got %s", cands[0])
+	}
+	idxHint, idxLocal := -1, -1
+	seen := make(map[string]bool, len(cands))
+	for i, c := range cands {
+		if seen[c] {
+			t.Fatalf("duplicate candidate %s", c)
+		}
+		seen[c] = true
+		if c == "30.19.39.37:24801" {
+			t.Fatalf("self IP should be excluded from candidates")
+		}
+		if c == "127.0.0.1:24801" || c == "169.254.1.2:24801" {
+			t.Fatalf("loopback/link-local should be excluded, got %s", c)
+		}
+		if c == "30.19.142.88:24801" {
+			idxHint = i
+		}
+		if c == "30.19.39.1:24801" {
+			idxLocal = i
+		}
+	}
+	if idxHint < 0 || idxLocal < 0 || idxHint >= idxLocal {
+		t.Fatalf("expected hint subnet before local subnet (idxHint=%d idxLocal=%d)", idxHint, idxLocal)
+	}
+}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -967,5 +969,56 @@ func TestMutualMasterSlaveSimultaneousSwitchNeverDeadlocks(t *testing.T) {
 		waitForCondition(t, 2*time.Second, func() bool {
 			return !(nodeA.mCap.IsRemoteActive() && nodeB.mCap.IsRemoteActive())
 		}, "both nodes must never stay locked in remote capture simultaneously")
+	}
+}
+
+func TestReconnectErrorPreservesAllTierErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Bind and immediately close an ephemeral TCP port so L0 dial is guaranteed refused.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	m, _, _ := newTestMaster(t, t.TempDir(), "127.0.0.1:1")
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	peer := config.PeerRecord{
+		NodeID:      "deadbeefdeadbeef",
+		Name:        "offline-peer",
+		Fingerprint: strings.Repeat("a", 64),
+		PublicKey:   "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		LastIP:      "127.0.0.1",
+		ControlPort: closedPort,
+		Hostname:    "nonexistent.dflink.invalid",
+		Enabled:     true,
+	}
+	peer.SetCoord(-1, 0)
+	if err := m.AddPeer(peer); err != nil {
+		t.Fatal(err)
+	}
+
+	statuses, err := m.Reconnect(ctx, "offline-peer", ReconnectOptions{})
+	if err == nil {
+		t.Fatalf("expected reconnect error for offline peer")
+	}
+	if len(statuses) != 1 {
+		t.Fatalf("expected 1 peer status, got %d", len(statuses))
+	}
+	msg := err.Error()
+	for _, want := range []string{"L0(", "L1(udp)", "L2(nonexistent.dflink.invalid)"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("expected reconnect error to contain %q, got %q", want, msg)
+		}
+		if !strings.Contains(statuses[0].LastError, want) {
+			t.Errorf("expected peer LastError to contain %q, got %q", want, statuses[0].LastError)
+		}
 	}
 }

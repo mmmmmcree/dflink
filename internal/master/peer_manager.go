@@ -308,7 +308,7 @@ func (pc *peerController) reconnect(dialCtx context.Context, opts ReconnectOptio
 	}
 	pc.mu.Unlock()
 
-	var lastErr error
+	var tierErrs []string
 
 	// L0: Direct dial last known IP
 	if peer.LastIP != "" {
@@ -316,7 +316,7 @@ func (pc *peerController) reconnect(dialCtx context.Context, opts ReconnectOptio
 		if st, err := pc.dialAndAttachLocked(dialCtx, addr, peer, opts.HardReset, "L0:last_ip", 1500*time.Millisecond, fromAutoLoop); err == nil {
 			return st, nil
 		} else {
-			lastErr = err
+			tierErrs = append(tierErrs, fmt.Sprintf("L0(%s): %v", addr, err))
 		}
 	}
 
@@ -331,7 +331,12 @@ func (pc *peerController) reconnect(dialCtx context.Context, opts ReconnectOptio
 		ExtraTargets:  pc.daemon.extraDiscoveryTargets(),
 	}
 	found, err := discovery.DiscoverPeer(dialCtx, pc.daemon.id, []config.PeerRecord{peer}, peer.NodeID, discOpts)
-	if err == nil {
+	if err != nil {
+		tierErrs = append(tierErrs, fmt.Sprintf("L1(udp): %v", err))
+	} else if len(found) == 0 {
+		tierErrs = append(tierErrs, "L1(udp): no reply")
+	} else {
+		var l1Err error
 		for _, f := range found {
 			port := f.ControlPort
 			if port <= 0 {
@@ -342,54 +347,69 @@ func (pc *peerController) reconnect(dialCtx context.Context, opts ReconnectOptio
 				if st, err := pc.dialAndAttachLocked(dialCtx, addr, peer, opts.HardReset, "L1:udp_discovery", 1500*time.Millisecond, fromAutoLoop); err == nil {
 					return st, nil
 				} else {
-					lastErr = err
+					l1Err = err
 				}
 			}
 		}
-	} else {
-		lastErr = err
+		if l1Err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("L1(udp): %v", l1Err))
+		}
+	}
+
+	if fromAutoLoop && pc.manualPause.Load() {
+		return pc.status(), errors.New("paused manually")
 	}
 
 	// L2: Fresh hostname / mDNS resolution
 	if peer.Hostname != "" {
-		if ips, err := discovery.FreshResolveIPv4(dialCtx, peer.Hostname); err == nil {
+		ips, err := discovery.FreshResolveIPv4(dialCtx, peer.Hostname)
+		if err != nil {
+			tierErrs = append(tierErrs, fmt.Sprintf("L2(%s): %v", peer.Hostname, err))
+		} else if len(ips) == 0 {
+			tierErrs = append(tierErrs, fmt.Sprintf("L2(%s): no IPv4 address", peer.Hostname))
+		} else {
+			var l2Err error
 			for _, ip := range ips {
 				addr := net.JoinHostPort(ip, strconv.Itoa(peer.ControlPort))
 				if st, err := pc.dialAndAttachLocked(dialCtx, addr, peer, opts.HardReset, "L2:hostname", 1500*time.Millisecond, fromAutoLoop); err == nil {
 					return st, nil
 				} else {
-					lastErr = err
+					l2Err = err
 				}
 			}
-		} else {
-			lastErr = err
+			if l2Err != nil {
+				tierErrs = append(tierErrs, fmt.Sprintf("L2(%s): %v", peer.Hostname, l2Err))
+			}
 		}
 	}
 
-	// L3: Optional /24 subnet TLS-fingerprint scan
+	// L3: Optional /24 subnet TLS-fingerprint scan (includes peer.LastIP's /24 first)
 	if opts.ScanSubnet {
 		fps := map[string]struct{}{strings.ToLower(peer.Fingerprint): {}}
-		if addr, _, err := discovery.ScanSubnetForPeer(dialCtx, pc.daemon.id, fps, peer.ControlPort, 64); err == nil {
+		if addr, _, err := discovery.ScanSubnetForPeer(dialCtx, pc.daemon.id, fps, peer.ControlPort, 64, peer.LastIP); err == nil {
 			if st, err := pc.dialAndAttachLocked(dialCtx, addr, peer, opts.HardReset, "L3:subnet_scan", 2000*time.Millisecond, fromAutoLoop); err == nil {
 				return st, nil
 			} else {
-				lastErr = err
+				tierErrs = append(tierErrs, fmt.Sprintf("L3(scan %s): %v", addr, err))
 			}
 		} else {
-			lastErr = err
+			tierErrs = append(tierErrs, fmt.Sprintf("L3(scan): %v", err))
 		}
 	}
 
-	if lastErr == nil {
-		lastErr = fmt.Errorf("peer %s unreachable via L0/L1/L2", peer.Name)
+	var finalErr error
+	if len(tierErrs) > 0 {
+		finalErr = errors.New(strings.Join(tierErrs, "; "))
+	} else {
+		finalErr = fmt.Errorf("peer %s unreachable via L0/L1/L2", peer.Name)
 	}
 	pc.mu.Lock()
 	if pc.sess == nil || pc.sess.IsClosed() {
 		pc.state = "disconnected"
 	}
-	pc.lastError = lastErr.Error()
+	pc.lastError = finalErr.Error()
 	pc.mu.Unlock()
-	return pc.status(), lastErr
+	return pc.status(), finalErr
 }
 
 func (pc *peerController) dialAndAttach(
