@@ -82,6 +82,9 @@ var (
 	procCreateProcessAsUserW  = modAdvapi32.NewProc("CreateProcessAsUserW")
 
 	procDragQueryFileW    = modShell32.NewProc("DragQueryFileW")
+	procILCreateFromPathW = modShell32.NewProc("ILCreateFromPathW")
+	procILGetSize         = modShell32.NewProc("ILGetSize")
+	procILFree            = modShell32.NewProc("ILFree")
 	procWTSQueryUserToken = modWtsapi32.NewProc("WTSQueryUserToken")
 	procOpenDesktopW      = modUser32.NewProc("OpenDesktopW")
 

@@ -26,11 +26,6 @@ func RuntimeDir(configDir string) string {
 	return filepath.Join(configDir, "runtime")
 }
 
-// ClipCacheDir returns the staging directory for clipboard file transfers.
-func ClipCacheDir(configDir string) string {
-	return filepath.Join(configDir, "cache", "clip")
-}
-
 // MasterConfigPath returns the path to master.json.
 func MasterConfigPath(configDir string) string {
 	return filepath.Join(configDir, "master.json")

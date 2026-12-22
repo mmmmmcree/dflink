@@ -372,7 +372,86 @@ func writeFilesDirect(hwnd uintptr, paths []string) error {
 			}
 		}
 	}
+
+	// Best-effort populate "Shell IDList Array" (CFSTR_SHELLIDLIST / CIDA) so Windows Shell Paste
+	// handlers (Explorer / OneCommander IContextMenu::InvokeCommand("paste")) match native copies.
+	if cida := buildShellIDListForPaths(cleaned); len(cida) > 0 {
+		if fmtName, err := syscall.UTF16PtrFromString("Shell IDList Array"); err == nil {
+			if fmtID, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(fmtName))); fmtID != 0 {
+				if hCida, _, _ := procGlobalAlloc.Call(gmemMoveable|gmemZeroInit, uintptr(len(cida))); hCida != 0 {
+					if cPtr, _, _ := procGlobalLock.Call(hCida); cPtr != 0 {
+						_, _, _ = procRtlMoveMemory.Call(cPtr, uintptr(unsafe.Pointer(&cida[0])), uintptr(len(cida)))
+						_, _, _ = procGlobalUnlock.Call(hCida)
+						if s, _, _ := procSetClipboardData.Call(fmtID, hCida); s == 0 {
+							_, _, _ = procGlobalFree.Call(hCida)
+						}
+					} else {
+						_, _, _ = procGlobalFree.Call(hCida)
+					}
+				}
+			}
+		}
+	}
 	return nil
+}
+
+// buildShellIDListBytes constructs a Windows CIDA ("Shell IDList Array") buffer
+// using an empty 2-byte Desktop root PIDL followed by each item's absolute PIDL.
+func buildShellIDListBytes(itemPIDLs [][]byte) []byte {
+	if len(itemPIDLs) == 0 {
+		return nil
+	}
+	headerSize := 4 + (len(itemPIDLs)+1)*4
+	total := headerSize + 2 // 2-byte empty Desktop root PIDL
+	for _, p := range itemPIDLs {
+		total += len(p)
+	}
+	buf := make([]byte, total)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(itemPIDLs)))
+
+	off := headerSize
+	// aoffset[0] -> empty Desktop root PIDL {0x00, 0x00}
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(off))
+	off += 2
+
+	for i, p := range itemPIDLs {
+		ao := 4 + (i+1)*4
+		binary.LittleEndian.PutUint32(buf[ao:ao+4], uint32(off))
+		copy(buf[off:off+len(p)], p)
+		off += len(p)
+	}
+	return buf
+}
+
+func buildShellIDListForPaths(paths []string) []byte {
+	if len(paths) == 0 {
+		return nil
+	}
+	if procILCreateFromPathW.Find() != nil || procILGetSize.Find() != nil || procILFree.Find() != nil {
+		return nil
+	}
+	pidls := make([][]byte, 0, len(paths))
+	for _, p := range paths {
+		ptr, err := syscall.UTF16PtrFromString(p)
+		if err != nil {
+			return nil
+		}
+		pidl, _, _ := procILCreateFromPathW.Call(uintptr(unsafe.Pointer(ptr)))
+		if pidl == 0 {
+			return nil
+		}
+		szRet, _, _ := procILGetSize.Call(pidl)
+		sz := int(uint32(szRet))
+		if sz <= 2 || sz > maxDropFilesBytes {
+			_, _, _ = procILFree.Call(pidl)
+			return nil
+		}
+		item := make([]byte, sz)
+		_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&item[0])), pidl, uintptr(sz))
+		_, _, _ = procILFree.Call(pidl)
+		pidls = append(pidls, item)
+	}
+	return buildShellIDListBytes(pidls)
 }
 
 func readSnapshotDirect() (files []string, text string, err error) {

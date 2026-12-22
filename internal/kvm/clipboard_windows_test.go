@@ -76,3 +76,40 @@ func TestWinClipHelperPayloadAndProcs(t *testing.T) {
 		t.Fatalf("payload round-trip mismatch: got=%#v want=%#v", got, orig)
 	}
 }
+
+func TestBuildShellIDListBytesAndRealPIDL(t *testing.T) {
+	item1 := []byte{0x04, 0x00, 0xAA, 0xBB, 0x00, 0x00}
+	item2 := []byte{0x05, 0x00, 0xCC, 0xDD, 0xEE, 0x00, 0x00}
+	cida := buildShellIDListBytes([][]byte{item1, item2})
+	if len(cida) == 0 {
+		t.Fatalf("expected non-empty CIDA buffer")
+	}
+	if cidl := binary.LittleEndian.Uint32(cida[0:4]); cidl != 2 {
+		t.Fatalf("cidl = %d, want 2", cidl)
+	}
+	off0 := int(binary.LittleEndian.Uint32(cida[4:8]))
+	off1 := int(binary.LittleEndian.Uint32(cida[8:12]))
+	off2 := int(binary.LittleEndian.Uint32(cida[12:16]))
+	if cida[off0] != 0 || cida[off0+1] != 0 {
+		t.Fatalf("expected empty Desktop root PIDL at off0=%d, got %v", off0, cida[off0:off0+2])
+	}
+	if !reflect.DeepEqual(cida[off1:off1+len(item1)], item1) {
+		t.Fatalf("item1 mismatch")
+	}
+	if !reflect.DeepEqual(cida[off2:off2+len(item2)], item2) {
+		t.Fatalf("item2 mismatch")
+	}
+
+	// Real read-only PIDL test (never touches live clipboard).
+	real := buildShellIDListForPaths([]string{t.TempDir()})
+	if len(real) < 12 {
+		t.Fatalf("expected valid real CIDA buffer, got len=%d", len(real))
+	}
+	if cidl := binary.LittleEndian.Uint32(real[0:4]); cidl != 1 {
+		t.Fatalf("real cidl = %d, want 1", cidl)
+	}
+	rOff0 := int(binary.LittleEndian.Uint32(real[4:8]))
+	if real[rOff0] != 0 || real[rOff0+1] != 0 {
+		t.Fatalf("expected real empty root PIDL at off0=%d", rOff0)
+	}
+}
