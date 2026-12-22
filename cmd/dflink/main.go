@@ -17,6 +17,7 @@ import (
 	"dflink/internal/discovery"
 	"dflink/internal/filexfer"
 	"dflink/internal/ipc"
+	"dflink/internal/kvm"
 	"dflink/internal/master"
 	"dflink/internal/priority"
 	"dflink/internal/proto"
@@ -80,6 +81,8 @@ func main() {
 		err = cmdLayout(args)
 	case "peer":
 		err = cmdPeer(args)
+	case "_win-clip":
+		err = kvm.RunWinClipHelper(args)
 	default:
 		printUsage()
 		err = fmt.Errorf("unknown command: %s", cmd)
@@ -791,6 +794,9 @@ func cmdStatus(args []string) error {
 			p.ScreenWidth, p.ScreenHeight, p.EffectiveScale, p.RTTMs, p.InputReady, peerAdmin, p.RecoveryTier)
 		if p.LastError != "" {
 			fmt.Printf("      last_error: %s\n", p.LastError)
+		}
+		if p.ClipStatus != "" {
+			fmt.Printf("      clip_status: %s\n", p.ClipStatus)
 		}
 	}
 	return nil

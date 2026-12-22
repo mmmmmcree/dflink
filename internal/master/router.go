@@ -468,7 +468,13 @@ func (r *Router) syncClipboardToPeer(peerID string, sess *tunnel.Session) {
 
 	if fc, ok := r.clipboard.(kvm.FileClipboard); ok && pc.supportsFileTransfer() && maxBytes > 0 {
 		files, err := fc.ReadFiles()
-		if err == nil && len(files) > 0 {
+		if err != nil {
+			note := fmt.Sprintf("clipboard read files failed: %v", err)
+			r.setClipNote(note)
+			r.daemon.logger.Printf("%s", note)
+			return
+		}
+		if len(files) > 0 {
 			r.clipMu.Lock()
 			samePaths := filexfer.EqualPathSets(files, r.lastLocalClipPaths)
 			lastSig := r.lastLocalClipSig

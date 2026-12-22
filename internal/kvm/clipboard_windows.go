@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -17,17 +19,98 @@ import (
 const (
 	dropFilesHeaderSize = 20
 	maxDropFilesBytes   = 4 << 20
+	clipCacheTTL        = 2 * time.Second
 )
 
-type winClipboard struct{}
+type winClipTask struct {
+	fn   func(hwnd uintptr)
+	done chan struct{}
+}
 
-// NewClipboard returns a pure-Go Windows UTF-16LE clipboard implementation.
-func NewClipboard() Clipboard { return &winClipboard{} }
+var (
+	winClipWorkerOnce sync.Once
+	winClipTaskCh     chan winClipTask
+)
 
-func openClipboardWithRetry() error {
+// ensureWinClipWorker runs all Win32 clipboard operations on a single OS-locked thread
+// owning a hidden message-only HWND so OpenClipboard/GetClipboardData/CloseClipboard
+// always execute cleanly with a valid owner window.
+func ensureWinClipWorker() chan winClipTask {
+	winClipWorkerOnce.Do(func() {
+		winClipTaskCh = make(chan winClipTask, 8)
+		ready := make(chan struct{})
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			var hwnd uintptr
+			classPtr, _ := syscall.UTF16PtrFromString("STATIC")
+			emptyPtr, _ := syscall.UTF16PtrFromString("")
+			hInst, _, _ := procGetModuleHandleW.Call(0)
+			if h, _, _ := procCreateWindowExW.Call(
+				0,
+				uintptr(unsafe.Pointer(classPtr)),
+				uintptr(unsafe.Pointer(emptyPtr)),
+				0,
+				0, 0, 0, 0,
+				hwndMessage,
+				0,
+				hInst,
+				0,
+			); h != 0 {
+				hwnd = h
+			}
+			close(ready)
+
+			for task := range winClipTaskCh {
+				task.fn(hwnd)
+				close(task.done)
+			}
+			if hwnd != 0 {
+				_, _, _ = procDestroyWindow.Call(hwnd)
+			}
+		}()
+		<-ready
+	})
+	return winClipTaskCh
+}
+
+func runOnWinClipThread(fn func(hwnd uintptr)) {
+	ch := ensureWinClipWorker()
+	done := make(chan struct{})
+	ch <- winClipTask{fn: fn, done: done}
+	<-done
+}
+
+type winClipboard struct {
+	configDir  string
+	isSystem   bool
+	directOnly bool
+
+	cacheMu    sync.Mutex
+	cachedText string
+	cachedAt   time.Time
+}
+
+// NewClipboard returns a pure-Go Windows clipboard implementation (text + CF_HDROP files).
+func NewClipboard() Clipboard {
+	return NewClipboardForDir("")
+}
+
+// NewClipboardForDir returns a Windows clipboard implementation aware of configDir.
+// When running as LocalSystem (admin=SYSTEM), it transparently executes clipboard I/O
+// inside the active console user's interactive session via `_win-clip`.
+func NewClipboardForDir(configDir string) Clipboard {
+	return &winClipboard{
+		configDir: configDir,
+		isSystem:  winIsCurrentProcessSystem(),
+	}
+}
+
+func openClipboardWithRetry(hwnd uintptr) error {
 	var lastErr error
-	for i := 0; i < 5; i++ {
-		r, _, err := procOpenClipboard.Call(0)
+	for i := 0; i < 6; i++ {
+		r, _, err := procOpenClipboard.Call(hwnd)
 		if r != 0 {
 			return nil
 		}
@@ -37,8 +120,8 @@ func openClipboardWithRetry() error {
 	return fmt.Errorf("OpenClipboard failed: %v", lastErr)
 }
 
-func (w *winClipboard) ReadText() (string, error) {
-	if err := openClipboardWithRetry(); err != nil {
+func readTextDirect(hwnd uintptr) (string, error) {
+	if err := openClipboardWithRetry(hwnd); err != nil {
 		return "", err
 	}
 	defer procCloseClipboard.Call()
@@ -66,7 +149,7 @@ func (w *winClipboard) ReadText() (string, error) {
 	return syscall.UTF16ToString(buf), nil
 }
 
-func (w *winClipboard) WriteText(text string) error {
+func writeTextDirect(hwnd uintptr, text string) error {
 	u16 := utf16.Encode([]rune(text))
 	u16 = append(u16, 0)
 	byteLen := uintptr(len(u16) * 2)
@@ -89,7 +172,7 @@ func (w *winClipboard) WriteText(text string) error {
 	_, _, _ = procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&u16[0])), byteLen)
 	_, _, _ = procGlobalUnlock.Call(hMem)
 
-	if err := openClipboardWithRetry(); err != nil {
+	if err := openClipboardWithRetry(hwnd); err != nil {
 		return err
 	}
 	defer procCloseClipboard.Call()
@@ -98,7 +181,6 @@ func (w *winClipboard) WriteText(text string) error {
 	if s, _, err := procSetClipboardData.Call(cfUnicodeText, hMem); s == 0 {
 		return fmt.Errorf("SetClipboardData failed: %v", err)
 	}
-	// Clipboard now owns hMem; do not free it.
 	freeMem = false
 	return nil
 }
@@ -116,8 +198,7 @@ func buildDropFilesBytes(paths []string) []byte {
 
 	buf := make([]byte, dropFilesHeaderSize+len(u16)*2)
 	binary.LittleEndian.PutUint32(buf[0:4], dropFilesHeaderSize) // pFiles
-	// pt.x (4:8), pt.y (8:12), fNC (12:16) remain 0
-	binary.LittleEndian.PutUint32(buf[16:20], 1) // fWide = TRUE (UTF-16LE)
+	binary.LittleEndian.PutUint32(buf[16:20], 1)                 // fWide = TRUE (UTF-16LE)
 
 	off := dropFilesHeaderSize
 	for _, unit := range u16 {
@@ -158,7 +239,6 @@ func parseDropFilesBytes(raw []byte) ([]string, error) {
 		return paths, nil
 	}
 
-	// ANSI fallback (rare legacy sources)
 	parts := bytes.Split(data, []byte{0})
 	for _, p := range parts {
 		if len(p) == 0 {
@@ -169,39 +249,68 @@ func parseDropFilesBytes(raw []byte) ([]string, error) {
 	return paths, nil
 }
 
-func (w *winClipboard) ReadFiles() ([]string, error) {
+func readDropFilesViaDragQuery(hDrop uintptr) ([]string, error) {
+	countRet, _, _ := procDragQueryFileW.Call(hDrop, uintptr(0xFFFFFFFF), 0, 0)
+	count := uint32(countRet)
+	if count == 0 {
+		return nil, nil
+	}
+	paths := make([]string, 0, count)
+	for i := uint32(0); i < count; i++ {
+		nRet, _, _ := procDragQueryFileW.Call(hDrop, uintptr(i), 0, 0)
+		n := uint32(nRet)
+		if n == 0 {
+			continue
+		}
+		buf := make([]uint16, n+1)
+		copied, _, _ := procDragQueryFileW.Call(hDrop, uintptr(i), uintptr(unsafe.Pointer(&buf[0])), uintptr(n+1))
+		if copied == 0 {
+			continue
+		}
+		paths = append(paths, syscall.UTF16ToString(buf[:copied]))
+	}
+	return paths, nil
+}
+
+func readFilesDirect(hwnd uintptr) ([]string, error) {
 	avail, _, _ := procIsClipboardFormatAvailable.Call(cfHDrop)
 	if avail == 0 {
 		return nil, nil
 	}
-	if err := openClipboardWithRetry(); err != nil {
+	if err := openClipboardWithRetry(hwnd); err != nil {
 		return nil, err
 	}
 	defer procCloseClipboard.Call()
 
-	h, _, _ := procGetClipboardData.Call(cfHDrop)
+	h, _, getErr := procGetClipboardData.Call(cfHDrop)
 	if h == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("GetClipboardData(CF_HDROP) failed: %v", getErr)
 	}
-	size, _, _ := procGlobalSize.Call(h)
-	if size < dropFilesHeaderSize {
-		return nil, nil
-	}
-	if size > maxDropFilesBytes {
-		return nil, fmt.Errorf("CF_HDROP payload too large: %d bytes", size)
-	}
-	ptr, _, _ := procGlobalLock.Call(h)
-	if ptr == 0 {
-		return nil, nil
-	}
-	defer procGlobalUnlock.Call(h)
 
-	buf := make([]byte, int(size))
-	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), ptr, size)
-	return parseDropFilesBytes(buf)
+	if paths, err := readDropFilesViaDragQuery(h); err == nil && len(paths) > 0 {
+		return paths, nil
+	}
+
+	// Fallback: inspect raw HGLOBAL DROPFILES memory directly.
+	size, _, _ := procGlobalSize.Call(h)
+	if size >= dropFilesHeaderSize && size <= maxDropFilesBytes {
+		if ptr, _, _ := procGlobalLock.Call(h); ptr != 0 {
+			buf := make([]byte, int(size))
+			_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), ptr, size)
+			_, _, _ = procGlobalUnlock.Call(h)
+			paths, err := parseDropFilesBytes(buf)
+			if err == nil && len(paths) > 0 {
+				return paths, nil
+			}
+			if err != nil {
+				return nil, fmt.Errorf("CF_HDROP parse failed: %w", err)
+			}
+		}
+	}
+	return nil, errors.New("CF_HDROP was advertised on clipboard but yielded no readable file paths")
 }
 
-func (w *winClipboard) WriteFiles(paths []string) error {
+func writeFilesDirect(hwnd uintptr, paths []string) error {
 	cleaned := make([]string, 0, len(paths))
 	for _, p := range paths {
 		if p == "" {
@@ -234,7 +343,7 @@ func (w *winClipboard) WriteFiles(paths []string) error {
 	_, _, _ = procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&raw[0])), uintptr(len(raw)))
 	_, _, _ = procGlobalUnlock.Call(hDrop)
 
-	if err := openClipboardWithRetry(); err != nil {
+	if err := openClipboardWithRetry(hwnd); err != nil {
 		return err
 	}
 	defer procCloseClipboard.Call()
@@ -245,7 +354,7 @@ func (w *winClipboard) WriteFiles(paths []string) error {
 	}
 	freeDrop = false
 
-	// Hint Windows Explorer to COPY rather than MOVE staged cache files.
+	// Hint Windows Explorer / OneCommander to COPY rather than MOVE staged cache files.
 	if fmtName, err := syscall.UTF16PtrFromString("Preferred DropEffect"); err == nil {
 		if fmtID, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(fmtName))); fmtID != 0 {
 			if hEff, _, _ := procGlobalAlloc.Call(gmemMoveable|gmemZeroInit, 4); hEff != 0 {
@@ -264,4 +373,123 @@ func (w *winClipboard) WriteFiles(paths []string) error {
 		}
 	}
 	return nil
+}
+
+func readSnapshotDirect() (files []string, text string, err error) {
+	runOnWinClipThread(func(hwnd uintptr) {
+		files, err = readFilesDirect(hwnd)
+		if err == nil && len(files) == 0 {
+			text, err = readTextDirect(hwnd)
+		}
+	})
+	return files, text, err
+}
+
+func (w *winClipboard) setCachedText(text string) {
+	w.cacheMu.Lock()
+	w.cachedText = text
+	w.cachedAt = time.Now()
+	w.cacheMu.Unlock()
+}
+
+func (w *winClipboard) takeCachedText() (string, bool) {
+	w.cacheMu.Lock()
+	defer w.cacheMu.Unlock()
+	if !w.cachedAt.IsZero() && time.Since(w.cachedAt) <= clipCacheTTL {
+		t := w.cachedText
+		w.cachedText = ""
+		w.cachedAt = time.Time{}
+		return t, true
+	}
+	return "", false
+}
+
+func (w *winClipboard) ReadText() (string, error) {
+	if w.isSystem && !w.directOnly {
+		if t, ok := w.takeCachedText(); ok {
+			return t, nil
+		}
+		resp, err := runUserSessionClipHelper(w.configDir, winClipHelperPayload{Op: "read"})
+		if err == nil {
+			if resp.Error != "" {
+				return "", errors.New(resp.Error)
+			}
+			return resp.Text, nil
+		}
+		if !errors.Is(err, errNoActiveUserSession) {
+			return "", err
+		}
+	}
+	var out string
+	var err error
+	runOnWinClipThread(func(hwnd uintptr) {
+		out, err = readTextDirect(hwnd)
+	})
+	return out, err
+}
+
+func (w *winClipboard) WriteText(text string) error {
+	if w.isSystem && !w.directOnly {
+		resp, err := runUserSessionClipHelper(w.configDir, winClipHelperPayload{Op: "write-text", Text: text})
+		if err == nil {
+			if resp.Error != "" {
+				return errors.New(resp.Error)
+			}
+			return nil
+		}
+		if !errors.Is(err, errNoActiveUserSession) {
+			return err
+		}
+	}
+	var err error
+	runOnWinClipThread(func(hwnd uintptr) {
+		err = writeTextDirect(hwnd, text)
+	})
+	return err
+}
+
+func (w *winClipboard) ReadFiles() ([]string, error) {
+	if w.isSystem && !w.directOnly {
+		resp, err := runUserSessionClipHelper(w.configDir, winClipHelperPayload{Op: "read"})
+		if err == nil {
+			if resp.Error != "" {
+				return nil, errors.New(resp.Error)
+			}
+			if len(resp.Files) == 0 {
+				w.setCachedText(resp.Text)
+			} else {
+				w.setCachedText("")
+			}
+			return resp.Files, nil
+		}
+		if !errors.Is(err, errNoActiveUserSession) {
+			return nil, err
+		}
+	}
+	var out []string
+	var err error
+	runOnWinClipThread(func(hwnd uintptr) {
+		out, err = readFilesDirect(hwnd)
+	})
+	return out, err
+}
+
+func (w *winClipboard) WriteFiles(paths []string) error {
+	if w.isSystem && !w.directOnly {
+		resp, err := runUserSessionClipHelper(w.configDir, winClipHelperPayload{Op: "write-files", Files: paths})
+		if err == nil {
+			if resp.Error != "" {
+				return errors.New(resp.Error)
+			}
+			return nil
+		}
+		if !errors.Is(err, errNoActiveUserSession) {
+			return err
+		}
+	}
+	var err error
+	runOnWinClipThread(func(hwnd uintptr) {
+		err = writeFilesDirect(hwnd, paths)
+	})
+	return err
 }

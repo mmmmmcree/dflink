@@ -50,6 +50,7 @@ type PeerStatus struct {
 	System         *bool   `json:"system,omitempty"`
 	RecoveryTier   string  `json:"recovery_tier,omitempty"`
 	LastError      string  `json:"last_error,omitempty"`
+	ClipStatus     string  `json:"clip_status,omitempty"`
 	LastSeen       string  `json:"last_seen,omitempty"`
 }
 
@@ -69,6 +70,7 @@ type peerController struct {
 	connectedAddr string
 	recoveryTier  string
 	lastError     string
+	clipStatus    string
 	osName        string
 	appVersion    string
 	screenW       int
@@ -312,6 +314,7 @@ func (pc *peerController) status() PeerStatus {
 		System:         pc.system,
 		RecoveryTier:   pc.recoveryTier,
 		LastError:      pc.lastError,
+		ClipStatus:     pc.clipStatus,
 		LastSeen:       peer.LastSeen,
 	}
 }
@@ -602,6 +605,7 @@ func (pc *peerController) attachHandshakedConn(
 				pc.screenH = st.ScreenHeight
 			}
 			pc.lastError = st.LastError
+			pc.clipStatus = st.ClipStatus
 			pc.mu.Unlock()
 		},
 	})
@@ -647,6 +651,7 @@ func (pc *peerController) attachHandshakedConn(
 		pc.system = nil
 	}
 	pc.lastError = ack.ErrorMessage
+	pc.clipStatus = ""
 	pc.mu.Unlock()
 
 	if oldSess != nil {
@@ -670,6 +675,7 @@ func (pc *peerController) attachHandshakedConn(
 			pc.state = "disconnected"
 			pc.connectedAddr = ""
 			pc.capabilities = nil
+			pc.clipStatus = ""
 			pc.lastError = fmt.Sprintf("%v", s.Err())
 		}
 		pc.mu.Unlock()

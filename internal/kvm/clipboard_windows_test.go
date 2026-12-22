@@ -4,6 +4,7 @@ package kvm
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -47,5 +48,31 @@ func TestDropFilesRoundTripAndEdgeCases(t *testing.T) {
 	binary.LittleEndian.PutUint32(bad[0:4], 999)
 	if _, err := parseDropFilesBytes(bad); err == nil {
 		t.Fatalf("expected error on invalid offset")
+	}
+}
+
+func TestWinClipHelperPayloadAndProcs(t *testing.T) {
+	if err := procDragQueryFileW.Find(); err != nil {
+		t.Fatalf("DragQueryFileW not found: %v", err)
+	}
+	if err := procWTSQueryUserToken.Find(); err != nil {
+		t.Fatalf("WTSQueryUserToken not found: %v", err)
+	}
+
+	orig := winClipHelperPayload{
+		Op:    "read",
+		Files: []string{`C:\temp\a.txt`, `D:\中文\b.zip`},
+		Text:  "sample",
+	}
+	raw, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var got winClipHelperPayload
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if !reflect.DeepEqual(got, orig) {
+		t.Fatalf("payload round-trip mismatch: got=%#v want=%#v", got, orig)
 	}
 }

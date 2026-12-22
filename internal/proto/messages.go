@@ -105,6 +105,7 @@ type StatusMsg struct {
 	Elevated     *bool  `json:"elevated,omitempty"`
 	System       *bool  `json:"system,omitempty"`
 	LastError    string `json:"last_error,omitempty"`
+	ClipStatus   string `json:"clip_status,omitempty"`
 }
 
 type ClipFilesOfferMsg struct {

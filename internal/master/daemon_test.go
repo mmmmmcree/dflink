@@ -1386,3 +1386,48 @@ func TestLegacyPeerWithoutFileCapabilityFallsBackToText(t *testing.T) {
 		return txt == "fallback-text"
 	}, "legacy peer text fallback")
 }
+
+func TestHotkeyReturnSyncsSlaveClipboardFiles(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, _, sClip := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, mClip := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	tok := s.StartPairingWindow(2 * time.Minute).Token
+	if _, err := m.Pair(ctx, tok, s.ControlAddr(), "left", "pc1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.FocusPeer("pc1"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool { return m.Status().ActiveFocus == "pc1" }, "focus pc1")
+
+	src := filepath.Join(t.TempDir(), "hotkey-file.txt")
+	if err := os.WriteFile(src, []byte("from-hotkey-return"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = sClip.WriteFiles([]string{src})
+
+	// Return via escape hotkey (sends FrameReleaseAll, not FrameLeave).
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEscape})
+	waitForCondition(t, 2*time.Second, func() bool { return m.Status().ActiveFocus == "local" }, "returned local")
+	waitForCondition(t, 3*time.Second, func() bool {
+		files, _ := mClip.ReadFiles()
+		return len(files) == 1 && filepath.Base(files[0]) == "hotkey-file.txt"
+	}, "slave clipboard file synced on hotkey return")
+	files, _ := mClip.ReadFiles()
+	got, err := os.ReadFile(files[0])
+	if err != nil || string(got) != "from-hotkey-return" {
+		t.Fatalf("content mismatch: err=%v body=%q", err, got)
+	}
+}

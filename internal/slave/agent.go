@@ -148,7 +148,7 @@ func New(opts Options) (*Agent, error) {
 	}
 	clip := opts.Clipboard
 	if clip == nil {
-		clip = kvm.NewClipboard()
+		clip = kvm.NewClipboardForDir(cfgDir)
 	}
 	return &Agent{
 		configDir:  cfgDir,
@@ -524,6 +524,12 @@ func (a *Agent) setClipNote(note string) {
 	a.mu.Unlock()
 }
 
+func (a *Agent) getClipNote() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.clipNote
+}
+
 func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 	a.mu.Lock()
 	masterID := a.activeMasterID
@@ -536,7 +542,13 @@ func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 
 	if fc, ok := a.clipboard.(kvm.FileClipboard); ok && proto.HasCapability(caps, proto.CapFileTransfer) && maxBytes > 0 {
 		files, err := fc.ReadFiles()
-		if err == nil && len(files) > 0 {
+		if err != nil {
+			note := fmt.Sprintf("clipboard read files failed: %v", err)
+			a.setClipNote(note)
+			a.logger.Printf("%s", note)
+			return
+		}
+		if len(files) > 0 {
 			if filexfer.EqualPathSets(files, lastPaths) {
 				return
 			}
@@ -568,11 +580,17 @@ func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 		}
 	}
 
-	if text, err := a.clipboard.ReadText(); err == nil && text != "" {
+	if text, err := a.clipboard.ReadText(); err != nil {
+		note := fmt.Sprintf("clipboard read text failed: %v", err)
+		a.setClipNote(note)
+		a.logger.Printf("%s", note)
+	} else if text != "" {
 		a.mu.Lock()
 		a.lastClipPaths = nil
 		a.lastClipSig = ""
+		a.clipNote = ""
 		a.mu.Unlock()
+		a.logger.Printf("synced clipboard text (%d bytes) to master", len(text))
 		_ = sess.SendClipboard(text)
 	}
 }
@@ -1029,12 +1047,21 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		},
 		OnReleaseAll: func() {
 			a.mu.Lock()
+			wasRemote := a.remoteControlled
 			a.remoteControlled = false
+			curSess := a.activeSess
 			a.mu.Unlock()
 			if a.inputQ != nil {
 				a.inputQ.EnqueueReleaseAll()
 			} else {
 				_ = a.injector.ReleaseAll()
+			}
+			// Sync Slave clipboard when returning to Master via hotkey or `dflink focus local`.
+			if wasRemote && clipSync && curSess != nil && !curSess.IsClosed() && a.clipSyncInFlight.CompareAndSwap(false, true) {
+				go func(s *tunnel.Session) {
+					defer a.clipSyncInFlight.Store(false)
+					a.syncClipboardToMaster(s)
+				}(curSess)
 			}
 		},
 		OnClipboard: func(text string) {
@@ -1096,39 +1123,45 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		_ = sess.SendScreenInfo(proto.ScreenInfoMsg{Width: b.W, Height: b.H, OS: runtime.GOOS, CoordScale: coordScale})
 		a.logger.Printf("master %q (%s) connected from %s", trusted.Name, masterNodeID, tc.RemoteAddr())
 		diagDone := make(chan struct{})
-		if dp, ok := a.injector.(kvm.DiagnosticsProvider); ok {
-			go func() {
-				ticker := time.NewTicker(500 * time.Millisecond)
-				defer ticker.Stop()
-				lastErr := ""
-				for {
-					select {
-					case <-diagDone:
-						return
-					case <-ctx.Done():
-						return
-					case <-ticker.C:
-						curErr := dp.LastInputError()
-						if curErr == lastErr {
-							continue
-						}
-						lastErr = curErr
-						if curErr != "" {
-							a.logger.Printf("input error: %s", curErr)
-						}
-						curB := a.injector.ScreenBounds()
-						_ = sess.SendStatus(proto.StatusMsg{
-							InputReady:   a.isInputReady(),
-							ScreenWidth:  curB.W,
-							ScreenHeight: curB.H,
-							Elevated:     elev,
-							System:       sys,
-							LastError:    curErr,
-						})
+		dp, hasDP := a.injector.(kvm.DiagnosticsProvider)
+		go func() {
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			lastErr := ""
+			lastClip := ""
+			for {
+				select {
+				case <-diagDone:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					curErr := ""
+					if hasDP {
+						curErr = dp.LastInputError()
 					}
+					curClip := a.getClipNote()
+					if curErr == lastErr && curClip == lastClip {
+						continue
+					}
+					if curErr != lastErr && curErr != "" {
+						a.logger.Printf("input error: %s", curErr)
+					}
+					lastErr = curErr
+					lastClip = curClip
+					curB := a.injector.ScreenBounds()
+					_ = sess.SendStatus(proto.StatusMsg{
+						InputReady:   a.isInputReady(),
+						ScreenWidth:  curB.W,
+						ScreenHeight: curB.H,
+						Elevated:     elev,
+						System:       sys,
+						LastError:    curErr,
+						ClipStatus:   curClip,
+					})
 				}
-			}()
-		}
+			}
+		}()
 		_ = sess.Run(ctx)
 		close(diagDone)
 	}
