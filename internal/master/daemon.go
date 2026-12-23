@@ -62,6 +62,7 @@ type PairOptions struct {
 	Position     string
 	Name         string
 	SwapCmdCtrl  bool
+	KeyMap       map[string]string
 	MouseScale   float64
 	ScrollScale  float64
 	InvertScroll bool
@@ -69,11 +70,12 @@ type PairOptions struct {
 
 // LayoutUpdate updates a peer's 2D coordinate and/or input scaling options.
 type LayoutUpdate struct {
-	Position     string   `json:"position,omitempty"`
-	SwapCmdCtrl  *bool    `json:"swap_cmd_ctrl,omitempty"`
-	MouseScale   *float64 `json:"mouse_scale,omitempty"`
-	ScrollScale  *float64 `json:"scroll_scale,omitempty"`
-	InvertScroll *bool    `json:"invert_scroll,omitempty"`
+	Position     string             `json:"position,omitempty"`
+	SwapCmdCtrl  *bool              `json:"swap_cmd_ctrl,omitempty"`
+	KeyMap       *map[string]string `json:"key_map,omitempty"`
+	MouseScale   *float64           `json:"mouse_scale,omitempty"`
+	ScrollScale  *float64           `json:"scroll_scale,omitempty"`
+	InvertScroll *bool              `json:"invert_scroll,omitempty"`
 }
 
 // Daemon is the standalone Master KVM controller daemon.
@@ -626,6 +628,11 @@ func (d *Daemon) PairWithOptions(dialCtx context.Context, opts PairOptions) (*co
 		hostname = discHostname
 	}
 
+	normKeyMap, err := kvm.ValidateKeyMap(opts.KeyMap)
+	if err != nil {
+		return nil, err
+	}
+
 	rec := config.PeerRecord{
 		NodeID:       slaveNodeID,
 		Name:         name,
@@ -633,6 +640,7 @@ func (d *Daemon) PairWithOptions(dialCtx context.Context, opts PairOptions) (*co
 		Fingerprint:  slaveFP,
 		PublicKey:    slavePub,
 		SwapCmdCtrl:  swapCmdCtrl,
+		KeyMap:       normKeyMap,
 		MouseScale:   opts.MouseScale,
 		ScrollScale:  opts.ScrollScale,
 		InvertScroll: opts.InvertScroll,
@@ -697,9 +705,9 @@ func (d *Daemon) nextFreeCoordLocked() (int, int) {
 	return 1, 0
 }
 
-// SetLayout updates a peer's 2D coordinate, Cmd/Ctrl swap flag, and/or mouse/scroll scaling.
+// SetLayout updates a peer's 2D coordinate, Cmd/Ctrl swap flag, key_map, and/or mouse/scroll scaling.
 func (d *Daemon) SetLayout(peerKey string, upd LayoutUpdate) error {
-	if upd.Position == "" && upd.SwapCmdCtrl == nil && upd.MouseScale == nil && upd.ScrollScale == nil && upd.InvertScroll == nil {
+	if upd.Position == "" && upd.SwapCmdCtrl == nil && upd.KeyMap == nil && upd.MouseScale == nil && upd.ScrollScale == nil && upd.InvertScroll == nil {
 		return errors.New("nothing to update: specify position or at least one option")
 	}
 	var hasPos bool
@@ -711,6 +719,14 @@ func (d *Daemon) SetLayout(peerKey string, upd LayoutUpdate) error {
 		}
 		newX, newY = x, y
 		hasPos = true
+	}
+	var normKeyMap map[string]string
+	if upd.KeyMap != nil {
+		var err error
+		normKeyMap, err = kvm.ValidateKeyMap(*upd.KeyMap)
+		if err != nil {
+			return err
+		}
 	}
 	if upd.MouseScale != nil && (*upd.MouseScale < 0 || *upd.MouseScale > 10) {
 		return fmt.Errorf("invalid mouse_scale %v (expected 0 for auto, or 0.1..10.0)", *upd.MouseScale)
@@ -740,6 +756,9 @@ func (d *Daemon) SetLayout(peerKey string, upd LayoutUpdate) error {
 	}
 	if upd.SwapCmdCtrl != nil {
 		d.cfg.Peers[idx].SwapCmdCtrl = *upd.SwapCmdCtrl
+	}
+	if upd.KeyMap != nil {
+		d.cfg.Peers[idx].KeyMap = normKeyMap
 	}
 	if upd.MouseScale != nil {
 		d.cfg.Peers[idx].MouseScale = *upd.MouseScale
@@ -1099,14 +1118,15 @@ func (d *Daemon) ipcMux() *http.ServeMux {
 			return
 		}
 		var req struct {
-			Token        string  `json:"token"`
-			Addr         string  `json:"addr"`
-			Position     string  `json:"position"`
-			Name         string  `json:"name"`
-			SwapCmdCtrl  bool    `json:"swap_cmd_ctrl"`
-			MouseScale   float64 `json:"mouse_scale"`
-			ScrollScale  float64 `json:"scroll_scale"`
-			InvertScroll bool    `json:"invert_scroll"`
+			Token        string            `json:"token"`
+			Addr         string            `json:"addr"`
+			Position     string            `json:"position"`
+			Name         string            `json:"name"`
+			SwapCmdCtrl  bool              `json:"swap_cmd_ctrl"`
+			KeyMap       map[string]string `json:"key_map"`
+			MouseScale   float64           `json:"mouse_scale"`
+			ScrollScale  float64           `json:"scroll_scale"`
+			InvertScroll bool              `json:"invert_scroll"`
 		}
 		if err := ipc.ReadJSON(r, &req); err != nil || req.Token == "" {
 			ipc.WriteError(w, http.StatusBadRequest, "token is required")
@@ -1118,6 +1138,7 @@ func (d *Daemon) ipcMux() *http.ServeMux {
 			Position:     req.Position,
 			Name:         req.Name,
 			SwapCmdCtrl:  req.SwapCmdCtrl,
+			KeyMap:       req.KeyMap,
 			MouseScale:   req.MouseScale,
 			ScrollScale:  req.ScrollScale,
 			InvertScroll: req.InvertScroll,
@@ -1193,6 +1214,12 @@ func (d *Daemon) ipcMux() *http.ServeMux {
 		if fpBytes, err := hex.DecodeString(strings.ToLower(p.Fingerprint)); err != nil || len(fpBytes) != 32 {
 			ipc.WriteError(w, http.StatusBadRequest, "invalid SHA-256 fingerprint hex")
 			return
+		}
+		if normKM, err := kvm.ValidateKeyMap(p.KeyMap); err != nil {
+			ipc.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		} else {
+			p.KeyMap = normKM
 		}
 		if p.Position == "" && p.PosX == nil && p.PosY == nil {
 			p.Position = "right"

@@ -15,9 +15,14 @@ import (
 )
 
 const (
-	winReturnCooldownMs = 300
-	winEdgeWarpInset    = 16
-	winRawMoveMaxAgeMs  = 150
+	winReturnCooldownMs    = 60
+	winEdgeHitCooldownMs   = 80
+	winEdgeWarpInset       = 6
+	winRawMoveMaxAgeMs     = 150
+	winPendingEdgeMaxAgeMs = 50
+	winMaxOvershootPx      = 120
+	winMaxInitialWarpJump  = 400
+	winRemoteEnterGuardMs  = 50
 )
 
 var (
@@ -29,33 +34,43 @@ var (
 )
 
 type winCapturer struct {
-	mu             sync.Mutex
-	onEvent        func(CaptureEvent)
-	evCh           chan CaptureEvent
-	escapeCh       chan struct{}
-	stopCh         chan struct{}
-	threadID       uint32
-	boundsPtr      atomic.Pointer[Rect]
-	anchorX        int32
-	anchorY        int32
-	remoteActive   atomic.Bool
-	rawInputActive atomic.Bool
-	rawSeenRel     atomic.Bool
-	rawDirReset    atomic.Bool
-	hookClipped    atomic.Bool
-	rawSpeedBits   atomic.Uint64
-	cooldownEnd    atomic.Int64 // unix milliseconds
-	lastPosValid   atomic.Bool
-	lastX          int32   // hook-thread only
-	lastY          int32   // hook-thread only
-	rawLastMoveMs  int64   // hook-thread only
-	rawAccumX      int     // hook-thread only
-	rawAccumY      int     // hook-thread only
-	rawRemX        float64 // hook-thread only
-	rawRemY        float64 // hook-thread only
-	selfElevated   bool
-	stopped        atomic.Bool
-	stopOnce       sync.Once
+	mu                    sync.Mutex
+	onEvent               func(CaptureEvent)
+	evCh                  chan CaptureEvent
+	escapeCh              chan struct{}
+	stopCh                chan struct{}
+	threadID              uint32
+	boundsPtr             atomic.Pointer[Rect]
+	anchorX               int32
+	anchorY               int32
+	remoteActive          atomic.Bool
+	rawInputActive        atomic.Bool
+	rawSeenRel            atomic.Bool
+	rawDirReset           atomic.Bool
+	localReset            atomic.Bool
+	remoteEnterGuardUntil atomic.Int64
+	edgeMask              EdgeMaskState
+	hookClipped           atomic.Bool
+	rawSpeedBits          atomic.Uint64
+	cooldownEnd           atomic.Int64 // unix milliseconds
+	lastPosValid          atomic.Bool
+	lastX                 int32   // hook-thread only
+	lastY                 int32   // hook-thread only
+	rawLastMoveMs         int64   // hook-thread only
+	rawLastXDir           int8    // hook-thread only (-1, 0, +1)
+	rawLastXMs            int64   // hook-thread only
+	rawLastYDir           int8    // hook-thread only (-1, 0, +1)
+	rawLastYMs            int64   // hook-thread only
+	pendingEdge           Edge    // hook-thread only: awaiting queued WM_INPUT confirmation
+	pendingEdgeNorm       float64 // hook-thread only
+	pendingEdgeMs         int64   // hook-thread only
+	pendingOverDX         int16   // hook-thread only
+	pendingOverDY         int16   // hook-thread only
+	rawRemX               float64 // hook-thread only
+	rawRemY               float64 // hook-thread only
+	selfElevated          bool
+	stopped               atomic.Bool
+	stopOnce              sync.Once
 
 	getClipCursor   func() (Rect, bool)
 	clearClipCursor func()
@@ -109,6 +124,61 @@ func (c *winCapturer) ScreenBounds() Rect {
 
 func (c *winCapturer) CoordScale() float64 {
 	return GetCoordScale()
+}
+
+func (c *winCapturer) SetEdgeMask(mask uint8) {
+	c.edgeMask.Set(mask)
+}
+
+func (c *winCapturer) activeEdgeMask() uint8 {
+	return c.edgeMask.Active()
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func clampOvershoot(v int) int16 {
+	if v > winMaxOvershootPx {
+		return winMaxOvershootPx
+	}
+	if v < -winMaxOvershootPx {
+		return -winMaxOvershootPx
+	}
+	return int16(v)
+}
+
+func rawDeltaMatchesEdge(e Edge, dx, dy int) bool {
+	switch e {
+	case EdgeLeft:
+		return dx < 0
+	case EdgeRight:
+		return dx > 0
+	case EdgeUp:
+		return dy < 0
+	case EdgeDown:
+		return dy > 0
+	default:
+		return false
+	}
+}
+
+func rawDeltaOpposesEdge(e Edge, dx, dy int) bool {
+	switch e {
+	case EdgeLeft:
+		return dx > 0
+	case EdgeRight:
+		return dx < 0
+	case EdgeUp:
+		return dy > 0
+	case EdgeDown:
+		return dy < 0
+	default:
+		return false
+	}
 }
 
 func (c *winCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) error {
@@ -328,17 +398,74 @@ func (c *winCapturer) handleRawMouseDelta(dx, dy int) {
 	}
 	c.rawSeenRel.Store(true)
 	now := c.nowMs()
-	if c.rawDirReset.Swap(false) || now-c.rawLastMoveMs > winRawMoveMaxAgeMs {
-		c.rawAccumX = 0
-		c.rawAccumY = 0
+	if c.rawDirReset.Swap(false) {
+		c.rawLastXDir = 0
+		c.rawLastXMs = 0
+		c.rawLastYDir = 0
+		c.rawLastYMs = 0
+		c.rawRemX = 0
+		c.rawRemY = 0
+		c.pendingEdge = EdgeNone
+		c.pendingEdgeMs = 0
+	}
+	if now-c.rawLastMoveMs > winRawMoveMaxAgeMs {
 		c.rawRemX = 0
 		c.rawRemY = 0
 	}
 	c.rawLastMoveMs = now
-	c.rawAccumX += dx
-	c.rawAccumY += dy
+	if dx < 0 {
+		c.rawLastXDir = -1
+		c.rawLastXMs = now
+	} else if dx > 0 {
+		c.rawLastXDir = 1
+		c.rawLastXMs = now
+	}
+	if dy < 0 {
+		c.rawLastYDir = -1
+		c.rawLastYMs = now
+	} else if dy > 0 {
+		c.rawLastYDir = 1
+		c.rawLastYMs = now
+	}
 
-	if !c.remoteActive.Load() || !c.hookClipped.Load() {
+	if !c.remoteActive.Load() {
+		if c.pendingEdge != EdgeNone {
+			if now-c.pendingEdgeMs > winPendingEdgeMaxAgeMs || now < c.cooldownEnd.Load() || !HasLeaveEdge(c.activeEdgeMask(), c.pendingEdge) {
+				c.pendingEdge = EdgeNone
+				c.pendingEdgeMs = 0
+			} else if rawDeltaMatchesEdge(c.pendingEdge, dx, dy) {
+				edge := c.pendingEdge
+				norm := c.pendingEdgeNorm
+				overDX := c.pendingOverDX
+				overDY := c.pendingOverDY
+				c.pendingEdge = EdgeNone
+				c.pendingEdgeMs = 0
+				b := c.ScreenBounds()
+				clipped := false
+				if c.getClipCursor != nil {
+					if clip, ok := c.getClipCursor(); isCursorClippedByApp(clip, ok, b) {
+						clipped = true
+					}
+				}
+				if !clipped {
+					c.cooldownEnd.Store(now + winEdgeHitCooldownMs)
+					c.emit(CaptureEvent{
+						Kind:        CaptureEdgeHit,
+						Edge:        edge,
+						NormPos:     norm,
+						OvershootDX: overDX,
+						OvershootDY: overDY,
+					})
+				}
+			} else if rawDeltaOpposesEdge(c.pendingEdge, dx, dy) {
+				c.pendingEdge = EdgeNone
+				c.pendingEdgeMs = 0
+			}
+		}
+		return
+	}
+
+	if !c.hookClipped.Load() {
 		return
 	}
 	mult := math.Float64frombits(c.rawSpeedBits.Load())
@@ -372,61 +499,96 @@ func isCursorClippedByApp(clip Rect, hasClip bool, b Rect) bool {
 }
 
 func (c *winCapturer) hasRecentOutwardRawMove(hit Edge, now int64) bool {
-	if now-c.rawLastMoveMs > winRawMoveMaxAgeMs {
-		return false
-	}
 	switch hit {
 	case EdgeLeft:
-		return c.rawAccumX < 0
+		return c.rawLastXDir < 0 && now-c.rawLastXMs <= winRawMoveMaxAgeMs
 	case EdgeRight:
-		return c.rawAccumX > 0
+		return c.rawLastXDir > 0 && now-c.rawLastXMs <= winRawMoveMaxAgeMs
 	case EdgeUp:
-		return c.rawAccumY < 0
+		return c.rawLastYDir < 0 && now-c.rawLastYMs <= winRawMoveMaxAgeMs
 	case EdgeDown:
-		return c.rawAccumY > 0
+		return c.rawLastYDir > 0 && now-c.rawLastYMs <= winRawMoveMaxAgeMs
 	default:
 		return false
 	}
 }
 
 func (c *winCapturer) handleLocalMouseMove(x, y int) {
-	hasLast := c.lastPosValid.Swap(true)
-	lx, ly := int(c.lastX), int(c.lastY)
-	c.lastX = int32(x)
-	c.lastY = int32(y)
-	now := c.nowMs()
-	if !hasLast || now < c.cooldownEnd.Load() {
-		return
+	if c.localReset.Swap(false) {
+		c.pendingEdge = EdgeNone
+		c.pendingEdgeMs = 0
 	}
 	b := c.ScreenBounds()
+	hasLast := c.lastPosValid.Swap(true)
+	lx, ly := int(c.lastX), int(c.lastY)
+	cx, cy := b.ClampPoint(x, y)
+	c.lastX = int32(cx)
+	c.lastY = int32(cy)
+	now := c.nowMs()
+	if !hasLast || now < c.cooldownEnd.Load() {
+		c.pendingEdge = EdgeNone
+		c.pendingEdgeMs = 0
+		return
+	}
+	mask := c.activeEdgeMask()
 	var hit Edge
-	if x <= b.X && x <= lx {
+	var overDX, overDY int16
+	// Prioritize strict overshoot across all enabled edges so sliding vertically
+	// along a clamped horizontal boundary (or vice versa) picks the real crossing edge.
+	if HasLeaveEdge(mask, EdgeLeft) && x < b.X {
 		hit = EdgeLeft
-	} else if x >= b.X+b.W-1 && x >= lx {
+		overDX = clampOvershoot(x - b.X)
+	} else if HasLeaveEdge(mask, EdgeRight) && x > b.X+b.W-1 {
 		hit = EdgeRight
-	} else if y <= b.Y && y <= ly {
+		overDX = clampOvershoot(x - (b.X + b.W - 1))
+	} else if HasLeaveEdge(mask, EdgeUp) && y < b.Y {
 		hit = EdgeUp
-	} else if y >= b.Y+b.H-1 && y >= ly {
+		overDY = clampOvershoot(y - b.Y)
+	} else if HasLeaveEdge(mask, EdgeDown) && y > b.Y+b.H-1 {
+		hit = EdgeDown
+		overDY = clampOvershoot(y - (b.Y + b.H - 1))
+	} else if HasLeaveEdge(mask, EdgeLeft) && x == b.X && x <= lx {
+		hit = EdgeLeft
+	} else if HasLeaveEdge(mask, EdgeRight) && x == b.X+b.W-1 && x >= lx {
+		hit = EdgeRight
+	} else if HasLeaveEdge(mask, EdgeUp) && y == b.Y && y <= ly {
+		hit = EdgeUp
+	} else if HasLeaveEdge(mask, EdgeDown) && y == b.Y+b.H-1 && y >= ly {
 		hit = EdgeDown
 	}
 	if hit == EdgeNone {
+		c.pendingEdge = EdgeNone
+		c.pendingEdgeMs = 0
 		return
 	}
 	// Guard 1: never switch focus while a foreground app (e.g. UE / game) holds a tight ClipCursor lock.
 	if c.getClipCursor != nil {
 		if clip, ok := c.getClipCursor(); isCursorClippedByApp(clip, ok, b) {
+			c.pendingEdge = EdgeNone
+			c.pendingEdgeMs = 0
 			return
 		}
 	}
+	norm := b.EdgeNormPos(hit, cx, cy)
 	// Guard 2: require recent physical outward Raw Input so synthetic SetCursorPos warps don't trigger edge switches.
+	// If WH_MOUSE_LL arrived before the queued WM_INPUT message, record a short-lived pending edge.
 	if c.rawInputActive.Load() && c.rawSeenRel.Load() && !c.hasRecentOutwardRawMove(hit, now) {
+		c.pendingEdge = hit
+		c.pendingEdgeNorm = norm
+		c.pendingEdgeMs = now
+		c.pendingOverDX = overDX
+		c.pendingOverDY = overDY
 		return
 	}
-	c.cooldownEnd.Store(now + 250)
+	c.pendingEdge = EdgeNone
+	c.pendingEdgeMs = 0
+	c.cooldownEnd.Store(now + winEdgeHitCooldownMs)
 	c.emit(CaptureEvent{
-		Kind:    CaptureEdgeHit,
-		Edge:    hit,
-		NormPos: b.EdgeNormPos(hit, x, y),
+		Kind:        CaptureEdgeHit,
+		Edge:        hit,
+		NormPos:     norm,
+		OvershootDX: overDX,
+		OvershootDY: overDY,
 	})
 }
 
@@ -493,25 +655,55 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 		}
 		atomic.StoreInt32(&c.anchorX, int32(ax))
 		atomic.StoreInt32(&c.anchorY, int32(ay))
+		now := time.Now().UnixMilli()
+		if c.nowMs != nil {
+			now = c.nowMs()
+		}
 		c.rawSpeedBits.Store(math.Float64bits(winMouseSpeedMultiplier(winGetMouseSpeed())))
+		c.localReset.Store(true)
 		c.rawDirReset.Store(true)
+		c.remoteEnterGuardUntil.Store(now + winRemoteEnterGuardMs)
 		c.remoteActive.Store(true)
 	} else {
-		c.remoteActive.Store(false)
+		now := time.Now().UnixMilli()
+		if c.nowMs != nil {
+			now = c.nowMs()
+		}
 		c.hookClipped.Store(false)
 		c.lastPosValid.Store(false)
+		c.localReset.Store(true)
 		c.rawDirReset.Store(true)
-		c.cooldownEnd.Store(time.Now().UnixMilli() + winReturnCooldownMs)
+		c.remoteEnterGuardUntil.Store(0)
+		c.cooldownEnd.Store(now + winReturnCooldownMs)
 		if warpEdge != EdgeNone {
 			x, y := b.EdgeEntryPoint(warpEdge, normPos, winEdgeWarpInset)
-			_ = winSetCursorPos(x, y)
-		} else if gx, gy, ok := winGetCursorPos(); ok {
-			if gx <= b.X+2 || gx >= b.X+b.W-3 || gy <= b.Y+2 || gy >= b.Y+b.H-3 {
+			if c.setCursorPos != nil {
+				_ = c.setCursorPos(x, y)
+			} else {
+				_ = winSetCursorPos(x, y)
+			}
+		} else {
+			var gx, gy int
+			var ok bool
+			if c.getCursorPos != nil {
+				gx, gy, ok = c.getCursorPos()
+			} else {
+				gx, gy, ok = winGetCursorPos()
+			}
+			if ok && (gx <= b.X+2 || gx >= b.X+b.W-3 || gy <= b.Y+2 || gy >= b.Y+b.H-3) {
 				pm := GetPrimaryMonitorRect()
+				if c.getPrimaryRect != nil {
+					pm = c.getPrimaryRect()
+				}
 				cx, cy := pm.Center()
-				_ = winSetCursorPos(cx, cy)
+				if c.setCursorPos != nil {
+					_ = c.setCursorPos(cx, cy)
+				} else {
+					_ = winSetCursorPos(cx, cy)
+				}
 			}
 		}
+		c.remoteActive.Store(false)
 	}
 	return nil
 }
@@ -567,6 +759,21 @@ func (c *winCapturer) handleRemoteHookMouseMove(ptX, ptY int32) {
 	}
 	dx := int(ptX - curX)
 	dy := int(ptY - curY)
+	if until := c.remoteEnterGuardUntil.Load(); until != 0 {
+		now := time.Now().UnixMilli()
+		if c.nowMs != nil {
+			now = c.nowMs()
+		}
+		if now > until {
+			c.remoteEnterGuardUntil.Store(0)
+		} else if absInt(dx) > winMaxInitialWarpJump || absInt(dy) > winMaxInitialWarpJump {
+			atomic.StoreInt32(&c.anchorX, curX)
+			atomic.StoreInt32(&c.anchorY, curY)
+			return
+		} else {
+			c.remoteEnterGuardUntil.Store(0)
+		}
+	}
 
 	b := c.ScreenBounds()
 	atEdge := curX <= int32(b.X)+2 || curX >= int32(b.X+b.W)-3 || curY <= int32(b.Y)+2 || curY >= int32(b.Y+b.H)-3

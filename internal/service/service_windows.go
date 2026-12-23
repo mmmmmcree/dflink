@@ -3,15 +3,12 @@
 package service
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"dflink/internal/ipc"
 )
 
 func taskName(role string) string {
@@ -75,33 +72,8 @@ func deleteWinService(name string) error {
 	return nil
 }
 
-func sendIPCShutdown(role, configDir string) {
-	if configDir == "" {
-		return
-	}
-	cli, cerr := ipc.NewClient(configDir, role)
-	if cerr != nil {
-		return
-	}
-	var out map[string]bool
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-	_ = cli.Post(ctx, "/v1/shutdown", map[string]any{}, &out)
-	cancel()
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		var st map[string]any
-		pctx, pcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		gerr := cli.Get(pctx, "/v1/status", &st)
-		pcancel()
-		if gerr != nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
 // stopRunningDaemon stops the Windows service (if installed), scheduled task, and any
-// detached `dflink.exe <role> run|service-host` process (including older binaries).
+// detached `dflink*.exe <role> run|service-host` process (including older or release-named binaries).
 func stopRunningDaemon(role, configDir string) {
 	name := taskName(role)
 	if winServiceExists(name) {
@@ -110,7 +82,7 @@ func stopRunningDaemon(role, configDir string) {
 	sendIPCShutdown(role, configDir)
 	_ = exec.Command("schtasks", "/End", "/TN", name).Run()
 	ps := fmt.Sprintf(
-		"$self = %d; Get-CimInstance Win32_Process -Filter \"Name='dflink.exe'\" | Where-Object { $_.ProcessId -ne $self -and $_.CommandLine -match '\\b%s\\s+(run|service-host)\\b' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+		"$self = %d; Get-CimInstance Win32_Process -Filter \"Name LIKE 'dflink%%.exe'\" | Where-Object { $_.ProcessId -ne $self -and $_.CommandLine -match '\\b%s\\s+(run|service-host)\\b' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
 		os.Getpid(), role,
 	)
 	_ = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps).Run()

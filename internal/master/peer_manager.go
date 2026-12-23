@@ -22,36 +22,37 @@ import (
 
 // PeerStatus describes the live status of a paired slave peer.
 type PeerStatus struct {
-	NodeID         string  `json:"node_id"`
-	Name           string  `json:"name"`
-	OS             string  `json:"os,omitempty"`
-	Version        string  `json:"version,omitempty"`
-	Position       string  `json:"position"`
-	PosX           int     `json:"pos_x"`
-	PosY           int     `json:"pos_y"`
-	SwapCmdCtrl    bool    `json:"swap_cmd_ctrl,omitempty"`
-	CoordScale     float64 `json:"coord_scale,omitempty"`
-	MouseScale     float64 `json:"mouse_scale,omitempty"`
-	EffectiveScale float64 `json:"effective_scale,omitempty"`
-	ScrollScale    float64 `json:"scroll_scale,omitempty"`
-	InvertScroll   bool    `json:"invert_scroll,omitempty"`
-	Fingerprint    string  `json:"fingerprint"`
-	LastIP         string  `json:"last_ip"`
-	ControlPort    int     `json:"control_port"`
-	Hostname       string  `json:"hostname,omitempty"`
-	Enabled        bool    `json:"enabled"`
-	State          string  `json:"state"` // connected | connecting | disconnected
-	ConnectedAddr  string  `json:"connected_addr,omitempty"`
-	RTTMs          int64   `json:"rtt_ms"`
-	ScreenWidth    int     `json:"screen_width,omitempty"`
-	ScreenHeight   int     `json:"screen_height,omitempty"`
-	InputReady     bool    `json:"input_ready"`
-	Elevated       *bool   `json:"elevated,omitempty"`
-	System         *bool   `json:"system,omitempty"`
-	RecoveryTier   string  `json:"recovery_tier,omitempty"`
-	LastError      string  `json:"last_error,omitempty"`
-	ClipStatus     string  `json:"clip_status,omitempty"`
-	LastSeen       string  `json:"last_seen,omitempty"`
+	NodeID         string            `json:"node_id"`
+	Name           string            `json:"name"`
+	OS             string            `json:"os,omitempty"`
+	Version        string            `json:"version,omitempty"`
+	Position       string            `json:"position"`
+	PosX           int               `json:"pos_x"`
+	PosY           int               `json:"pos_y"`
+	SwapCmdCtrl    bool              `json:"swap_cmd_ctrl,omitempty"`
+	KeyMap         map[string]string `json:"key_map,omitempty"`
+	CoordScale     float64           `json:"coord_scale,omitempty"`
+	MouseScale     float64           `json:"mouse_scale,omitempty"`
+	EffectiveScale float64           `json:"effective_scale,omitempty"`
+	ScrollScale    float64           `json:"scroll_scale,omitempty"`
+	InvertScroll   bool              `json:"invert_scroll,omitempty"`
+	Fingerprint    string            `json:"fingerprint"`
+	LastIP         string            `json:"last_ip"`
+	ControlPort    int               `json:"control_port"`
+	Hostname       string            `json:"hostname,omitempty"`
+	Enabled        bool              `json:"enabled"`
+	State          string            `json:"state"` // connected | connecting | disconnected
+	ConnectedAddr  string            `json:"connected_addr,omitempty"`
+	RTTMs          int64             `json:"rtt_ms"`
+	ScreenWidth    int               `json:"screen_width,omitempty"`
+	ScreenHeight   int               `json:"screen_height,omitempty"`
+	InputReady     bool              `json:"input_ready"`
+	Elevated       *bool             `json:"elevated,omitempty"`
+	System         *bool             `json:"system,omitempty"`
+	RecoveryTier   string            `json:"recovery_tier,omitempty"`
+	LastError      string            `json:"last_error,omitempty"`
+	ClipStatus     string            `json:"clip_status,omitempty"`
+	LastSeen       string            `json:"last_seen,omitempty"`
 }
 
 // ReconnectOptions controls recovery ladder behavior.
@@ -294,6 +295,7 @@ func (pc *peerController) status() PeerStatus {
 		PosX:           px,
 		PosY:           py,
 		SwapCmdCtrl:    peer.SwapCmdCtrl,
+		KeyMap:         kvm.CloneKeyMapNames(peer.KeyMap),
 		CoordScale:     cs,
 		MouseScale:     peer.MouseScale,
 		EffectiveScale: eff,

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -51,6 +52,11 @@ func Install(opts Options) (Result, error) {
 	}
 
 	if opts.UpdateShell {
+		shell := strings.ToLower(filepath.Base(os.Getenv("SHELL")))
+		if shell == "fish" {
+			res.Note = fmt.Sprintf("fish shell detected. Run:\n  fish_add_path %s", binDir)
+			return res, nil
+		}
 		profile, err := detectShellProfile()
 		if err != nil {
 			return res, err
@@ -100,7 +106,7 @@ func Uninstall(opts Options) (Result, error) {
 	if err != nil {
 		return res, nil
 	}
-	for _, name := range []string{".zshrc", ".bashrc", ".profile"} {
+	for _, name := range []string{".zshrc", ".bashrc", ".bash_profile", ".profile"} {
 		p := filepath.Join(home, name)
 		raw, rerr := os.ReadFile(p)
 		if rerr != nil {
@@ -126,6 +132,9 @@ func detectShellProfile() (string, error) {
 	case "zsh":
 		return filepath.Join(home, ".zshrc"), nil
 	case "bash":
+		if runtime.GOOS == "darwin" {
+			return filepath.Join(home, ".bash_profile"), nil
+		}
 		return filepath.Join(home, ".bashrc"), nil
 	}
 	for _, name := range []string{".zshrc", ".bashrc"} {

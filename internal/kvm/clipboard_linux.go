@@ -19,6 +19,16 @@ type linuxClipboard struct{}
 // or X11 (xclip/xsel), with graceful fallback on errors.
 func NewClipboard() Clipboard { return &linuxClipboard{} }
 
+func isGTKDesktop() bool {
+	desk := strings.ToUpper(os.Getenv("XDG_CURRENT_DESKTOP"))
+	for _, k := range []string{"GNOME", "XFCE", "CINNAMON", "MATE", "BUDGIE", "PANTHEON"} {
+		if strings.Contains(desk, k) {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *linuxClipboard) ReadText() (string, error) {
 	foundTool := false
 	try := func(bin string, args ...string) (string, bool) {
@@ -37,8 +47,12 @@ func (l *linuxClipboard) ReadText() (string, error) {
 	}
 
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if txt, ok := try("wl-paste", "--no-newline"); ok {
-			return txt, nil
+		if _, err := exec.LookPath("wl-paste"); err == nil {
+			// Do not fall through to XWayland xclip/xsel on empty Wayland clipboards.
+			if txt, ok := try("wl-paste", "--no-newline"); ok {
+				return txt, nil
+			}
+			return "", nil
 		}
 	}
 	if txt, ok := try("xclip", "-selection", "clipboard", "-o"); ok {
@@ -75,8 +89,8 @@ func (l *linuxClipboard) WriteText(text string) error {
 	}
 
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if found, err := writeWith("wl-copy"); found && err == nil {
-			return nil
+		if found, err := writeWith("wl-copy"); found {
+			return err
 		}
 	}
 	if found, err := writeWith("xclip", "-selection", "clipboard"); found && err == nil {
@@ -89,7 +103,7 @@ func (l *linuxClipboard) WriteText(text string) error {
 }
 
 func (l *linuxClipboard) ReadFiles() ([]string, error) {
-	readURI := func(listBin string, listArgs []string, readBin string, readArgs []string) ([]string, bool) {
+	readURI := func(listBin string, listArgs []string, readBin string, readArgsFn func(mime string) []string) ([]string, bool) {
 		lp, err := exec.LookPath(listBin)
 		if err != nil {
 			return nil, false
@@ -104,18 +118,22 @@ func (l *linuxClipboard) ReadFiles() ([]string, error) {
 		if err != nil {
 			return nil, false
 		}
-		hasURI := false
+		mime := ""
 		for _, line := range strings.Split(string(typesOut), "\n") {
-			if strings.TrimSpace(line) == "text/uri-list" {
-				hasURI = true
+			t := strings.TrimSpace(line)
+			if t == "x-special/gnome-copied-files" {
+				mime = t
 				break
 			}
+			if t == "text/uri-list" && mime == "" {
+				mime = t
+			}
 		}
-		if !hasURI {
+		if mime == "" {
 			return nil, true
 		}
 		rctx, rcancel := context.WithTimeout(context.Background(), linuxClipboardTimeout)
-		out, err := exec.CommandContext(rctx, rp, readArgs...).Output()
+		out, err := exec.CommandContext(rctx, rp, readArgsFn(mime)...).Output()
 		rcancel()
 		if err != nil {
 			return nil, false
@@ -124,19 +142,31 @@ func (l *linuxClipboard) ReadFiles() ([]string, error) {
 	}
 
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if files, ok := readURI("wl-paste", []string{"--list-types"}, "wl-paste", []string{"--type", "text/uri-list"}); ok {
-			return files, nil
+		if _, err := exec.LookPath("wl-paste"); err == nil {
+			if files, ok := readURI("wl-paste", []string{"--list-types"}, "wl-paste", func(mime string) []string {
+				return []string{"--type", mime}
+			}); ok {
+				return files, nil
+			}
+			return nil, nil
 		}
 	}
-	if files, ok := readURI("xclip", []string{"-selection", "clipboard", "-t", "TARGETS", "-o"}, "xclip", []string{"-selection", "clipboard", "-t", "text/uri-list", "-o"}); ok {
+	if files, ok := readURI("xclip", []string{"-selection", "clipboard", "-t", "TARGETS", "-o"}, "xclip", func(mime string) []string {
+		return []string{"-selection", "clipboard", "-t", mime, "-o"}
+	}); ok {
 		return files, nil
 	}
 	return nil, nil
 }
 
 func (l *linuxClipboard) WriteFiles(paths []string) error {
-	uriList := formatFileURIList(paths)
-	if uriList == "" {
+	mime := "text/uri-list"
+	payload := formatFileURIList(paths)
+	if isGTKDesktop() {
+		mime = "x-special/gnome-copied-files"
+		payload = formatGnomeCopiedFiles(paths)
+	}
+	if payload == "" {
 		return errors.New("no file paths to write to clipboard")
 	}
 	writeWith := func(bin string, args ...string) (bool, error) {
@@ -154,18 +184,18 @@ func (l *linuxClipboard) WriteFiles(paths []string) error {
 		if err := cmd.Start(); err != nil {
 			return true, err
 		}
-		_, _ = stdin.Write([]byte(uriList))
+		_, _ = stdin.Write([]byte(payload))
 		_ = stdin.Close()
 		return true, cmd.Wait()
 	}
 
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if found, err := writeWith("wl-copy", "--type", "text/uri-list"); found && err == nil {
-			return nil
+		if found, err := writeWith("wl-copy", "--type", mime); found {
+			return err
 		}
 	}
-	if found, err := writeWith("xclip", "-selection", "clipboard", "-t", "text/uri-list"); found && err == nil {
+	if found, err := writeWith("xclip", "-selection", "clipboard", "-t", mime); found && err == nil {
 		return nil
 	}
-	return errors.New("no working clipboard utility for text/uri-list (install wl-clipboard or xclip)")
+	return errors.New("no working clipboard utility for file list (install wl-clipboard or xclip)")
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 )
 
 // Edge identifies one of the four monitor boundaries.
@@ -96,6 +97,9 @@ const (
 	edgeBitUp
 	edgeBitDown
 )
+
+// AllEdgesMask enables edge-hit detection on all four screen boundaries.
+const AllEdgesMask uint8 = edgeBitLeft | edgeBitRight | edgeBitUp | edgeBitDown
 
 // EdgeBit returns the bitmask flag for edge e.
 func EdgeBit(e Edge) uint8 {
@@ -430,10 +434,32 @@ const (
 
 // CaptureEvent is emitted asynchronously by a Capturer.
 type CaptureEvent struct {
-	Kind    CaptureEventKind
-	Input   InputEvent
-	Edge    Edge
-	NormPos float64
+	Kind        CaptureEventKind
+	Input       InputEvent
+	Edge        Edge
+	NormPos     float64
+	OvershootDX int16
+	OvershootDY int16
+}
+
+// EdgeMaskState stores the optional neighbor-connected edge mask shared by platform capturers.
+type EdgeMaskState struct {
+	custom atomic.Bool
+	mask   atomic.Uint32
+}
+
+// Set restricts edge-hit detection to edges enabled in mask.
+func (e *EdgeMaskState) Set(mask uint8) {
+	e.mask.Store(uint32(mask))
+	e.custom.Store(true)
+}
+
+// Active returns the currently enabled edge mask (AllEdgesMask until Set is called).
+func (e *EdgeMaskState) Active() uint8 {
+	if !e.custom.Load() {
+		return AllEdgesMask
+	}
+	return uint8(e.mask.Load())
 }
 
 // EnterParams configures a slave injector when focus enters its screen.
@@ -442,6 +468,7 @@ type EnterParams struct {
 	NormPos      float64
 	LeaveEdges   []Edge
 	SwapCmdCtrl  bool
+	KeyMap       map[uint16]uint16
 	MouseScale   float64
 	ScrollScale  float64
 	InvertScroll bool
@@ -451,6 +478,7 @@ type EnterParams struct {
 type InjectorConfig struct {
 	LeaveEdges   []Edge
 	SwapCmdCtrl  bool
+	KeyMap       map[uint16]uint16
 	MouseScale   float64
 	ScrollScale  float64
 	InvertScroll bool
@@ -463,6 +491,12 @@ type Capturer interface {
 	ScreenBounds() Rect
 	CoordScale() float64
 	Stop() error
+}
+
+// EdgeMaskSetter is optionally implemented by Capturers to restrict edge-hit
+// detection to edges that actually have a connected neighbor.
+type EdgeMaskSetter interface {
+	SetEdgeMask(mask uint8)
 }
 
 // Injector synthesizes keyboard/mouse input on Slave.

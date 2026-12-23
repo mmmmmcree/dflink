@@ -1,113 +1,119 @@
 package kvm
 
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
 // Canonical keycodes match Linux evdev physical key codes (linux/input-event-codes.h).
 const (
-	KeyReserved    uint16 = 0
-	KeyEsc         uint16 = 1
-	Key1           uint16 = 2
-	Key2           uint16 = 3
-	Key3           uint16 = 4
-	Key4           uint16 = 5
-	Key5           uint16 = 6
-	Key6           uint16 = 7
-	Key7           uint16 = 8
-	Key8           uint16 = 9
-	Key9           uint16 = 10
-	Key0           uint16 = 11
-	KeyMinus       uint16 = 12
-	KeyEqual       uint16 = 13
-	KeyBackspace   uint16 = 14
-	KeyTab         uint16 = 15
-	KeyQ           uint16 = 16
-	KeyW           uint16 = 17
-	KeyE           uint16 = 18
-	KeyR           uint16 = 19
-	KeyT           uint16 = 20
-	KeyY           uint16 = 21
-	KeyU           uint16 = 22
-	KeyI           uint16 = 23
-	KeyO           uint16 = 24
-	KeyP           uint16 = 25
-	KeyLeftBrace   uint16 = 26
-	KeyRightBrace  uint16 = 27
-	KeyEnter       uint16 = 28
-	KeyLeftCtrl    uint16 = 29
-	KeyA           uint16 = 30
-	KeyS           uint16 = 31
-	KeyD           uint16 = 32
-	KeyF           uint16 = 33
-	KeyG           uint16 = 34
-	KeyH           uint16 = 35
-	KeyJ           uint16 = 36
-	KeyK           uint16 = 37
-	KeyL           uint16 = 38
-	KeySemicolon   uint16 = 39
-	KeyApostrophe  uint16 = 40
-	KeyGrave       uint16 = 41
-	KeyLeftShift   uint16 = 42
-	KeyBackslash   uint16 = 43
-	KeyZ           uint16 = 44
-	KeyX           uint16 = 45
-	KeyC           uint16 = 46
-	KeyV           uint16 = 47
-	KeyB           uint16 = 48
-	KeyN           uint16 = 49
-	KeyM           uint16 = 50
-	KeyComma       uint16 = 51
-	KeyDot         uint16 = 52
-	KeySlash       uint16 = 53
-	KeyRightShift  uint16 = 54
-	KeyKPAsterisk  uint16 = 55
-	KeyLeftAlt     uint16 = 56
-	KeySpace       uint16 = 57
-	KeyCapsLock    uint16 = 58
-	KeyF1          uint16 = 59
-	KeyF2          uint16 = 60
-	KeyF3          uint16 = 61
-	KeyF4          uint16 = 62
-	KeyF5          uint16 = 63
-	KeyF6          uint16 = 64
-	KeyF7          uint16 = 65
-	KeyF8          uint16 = 66
-	KeyF9          uint16 = 67
-	KeyF10         uint16 = 68
-	KeyNumLock     uint16 = 69
-	KeyScrollLock  uint16 = 70
-	KeyKP7         uint16 = 71
-	KeyKP8         uint16 = 72
-	KeyKP9         uint16 = 73
-	KeyKPMinus     uint16 = 74
-	KeyKP4         uint16 = 75
-	KeyKP5         uint16 = 76
-	KeyKP6         uint16 = 77
-	KeyKPPlus      uint16 = 78
-	KeyKP1         uint16 = 79
-	KeyKP2         uint16 = 80
-	KeyKP3         uint16 = 81
-	KeyKP0         uint16 = 82
-	KeyKPDot       uint16 = 83
-	Key102nd       uint16 = 86
-	KeyF11         uint16 = 87
-	KeyF12         uint16 = 88
-	KeyKPEnter     uint16 = 96
-	KeyRightCtrl   uint16 = 97
-	KeyKPSlash     uint16 = 98
-	KeySysRq       uint16 = 99
-	KeyRightAlt    uint16 = 100
-	KeyHome        uint16 = 102
-	KeyUp          uint16 = 103
-	KeyPageUp      uint16 = 104
-	KeyLeft        uint16 = 105
-	KeyRight       uint16 = 106
-	KeyEnd         uint16 = 107
-	KeyDown        uint16 = 108
-	KeyPageDown    uint16 = 109
-	KeyInsert      uint16 = 110
-	KeyDelete      uint16 = 111
-	KeyPause       uint16 = 119
-	KeyLeftMeta    uint16 = 125
-	KeyRightMeta   uint16 = 126
-	KeyMenu        uint16 = 127
+	KeyReserved   uint16 = 0
+	KeyEsc        uint16 = 1
+	Key1          uint16 = 2
+	Key2          uint16 = 3
+	Key3          uint16 = 4
+	Key4          uint16 = 5
+	Key5          uint16 = 6
+	Key6          uint16 = 7
+	Key7          uint16 = 8
+	Key8          uint16 = 9
+	Key9          uint16 = 10
+	Key0          uint16 = 11
+	KeyMinus      uint16 = 12
+	KeyEqual      uint16 = 13
+	KeyBackspace  uint16 = 14
+	KeyTab        uint16 = 15
+	KeyQ          uint16 = 16
+	KeyW          uint16 = 17
+	KeyE          uint16 = 18
+	KeyR          uint16 = 19
+	KeyT          uint16 = 20
+	KeyY          uint16 = 21
+	KeyU          uint16 = 22
+	KeyI          uint16 = 23
+	KeyO          uint16 = 24
+	KeyP          uint16 = 25
+	KeyLeftBrace  uint16 = 26
+	KeyRightBrace uint16 = 27
+	KeyEnter      uint16 = 28
+	KeyLeftCtrl   uint16 = 29
+	KeyA          uint16 = 30
+	KeyS          uint16 = 31
+	KeyD          uint16 = 32
+	KeyF          uint16 = 33
+	KeyG          uint16 = 34
+	KeyH          uint16 = 35
+	KeyJ          uint16 = 36
+	KeyK          uint16 = 37
+	KeyL          uint16 = 38
+	KeySemicolon  uint16 = 39
+	KeyApostrophe uint16 = 40
+	KeyGrave      uint16 = 41
+	KeyLeftShift  uint16 = 42
+	KeyBackslash  uint16 = 43
+	KeyZ          uint16 = 44
+	KeyX          uint16 = 45
+	KeyC          uint16 = 46
+	KeyV          uint16 = 47
+	KeyB          uint16 = 48
+	KeyN          uint16 = 49
+	KeyM          uint16 = 50
+	KeyComma      uint16 = 51
+	KeyDot        uint16 = 52
+	KeySlash      uint16 = 53
+	KeyRightShift uint16 = 54
+	KeyKPAsterisk uint16 = 55
+	KeyLeftAlt    uint16 = 56
+	KeySpace      uint16 = 57
+	KeyCapsLock   uint16 = 58
+	KeyF1         uint16 = 59
+	KeyF2         uint16 = 60
+	KeyF3         uint16 = 61
+	KeyF4         uint16 = 62
+	KeyF5         uint16 = 63
+	KeyF6         uint16 = 64
+	KeyF7         uint16 = 65
+	KeyF8         uint16 = 66
+	KeyF9         uint16 = 67
+	KeyF10        uint16 = 68
+	KeyNumLock    uint16 = 69
+	KeyScrollLock uint16 = 70
+	KeyKP7        uint16 = 71
+	KeyKP8        uint16 = 72
+	KeyKP9        uint16 = 73
+	KeyKPMinus    uint16 = 74
+	KeyKP4        uint16 = 75
+	KeyKP5        uint16 = 76
+	KeyKP6        uint16 = 77
+	KeyKPPlus     uint16 = 78
+	KeyKP1        uint16 = 79
+	KeyKP2        uint16 = 80
+	KeyKP3        uint16 = 81
+	KeyKP0        uint16 = 82
+	KeyKPDot      uint16 = 83
+	Key102nd      uint16 = 86
+	KeyF11        uint16 = 87
+	KeyF12        uint16 = 88
+	KeyKPEnter    uint16 = 96
+	KeyRightCtrl  uint16 = 97
+	KeyKPSlash    uint16 = 98
+	KeySysRq      uint16 = 99
+	KeyRightAlt   uint16 = 100
+	KeyHome       uint16 = 102
+	KeyUp         uint16 = 103
+	KeyPageUp     uint16 = 104
+	KeyLeft       uint16 = 105
+	KeyRight      uint16 = 106
+	KeyEnd        uint16 = 107
+	KeyDown       uint16 = 108
+	KeyPageDown   uint16 = 109
+	KeyInsert     uint16 = 110
+	KeyDelete     uint16 = 111
+	KeyPause      uint16 = 119
+	KeyLeftMeta   uint16 = 125
+	KeyRightMeta  uint16 = 126
+	KeyMenu       uint16 = 127
 )
 
 type winScanSpec struct {
@@ -294,6 +300,7 @@ var canonicalToMac = map[uint16]uint16{
 	KeyKPAsterisk: 67,
 	KeyKPPlus:     69,
 	KeyNumLock:    71,
+	KeyScrollLock: 107,
 	KeyKPSlash:    75,
 	KeyKPEnter:    76,
 	KeyKPMinus:    78,
@@ -420,4 +427,420 @@ func ApplySwapCmdCtrl(code uint16, swap bool) uint16 {
 	default:
 		return code
 	}
+}
+
+func cloneKeyMapCodes(src map[uint16]uint16) map[uint16]uint16 {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[uint16]uint16, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// CloneKeyMapNames returns a shallow copy of a string key map (nil when empty).
+func CloneKeyMapNames(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+var canonicalKeyNames = map[uint16]string{
+	KeyEsc:        "esc",
+	Key1:          "1",
+	Key2:          "2",
+	Key3:          "3",
+	Key4:          "4",
+	Key5:          "5",
+	Key6:          "6",
+	Key7:          "7",
+	Key8:          "8",
+	Key9:          "9",
+	Key0:          "0",
+	KeyMinus:      "minus",
+	KeyEqual:      "equal",
+	KeyBackspace:  "backspace",
+	KeyTab:        "tab",
+	KeyQ:          "q",
+	KeyW:          "w",
+	KeyE:          "e",
+	KeyR:          "r",
+	KeyT:          "t",
+	KeyY:          "y",
+	KeyU:          "u",
+	KeyI:          "i",
+	KeyO:          "o",
+	KeyP:          "p",
+	KeyLeftBrace:  "lbrace",
+	KeyRightBrace: "rbrace",
+	KeyEnter:      "enter",
+	KeyLeftCtrl:   "lctrl",
+	KeyA:          "a",
+	KeyS:          "s",
+	KeyD:          "d",
+	KeyF:          "f",
+	KeyG:          "g",
+	KeyH:          "h",
+	KeyJ:          "j",
+	KeyK:          "k",
+	KeyL:          "l",
+	KeySemicolon:  "semicolon",
+	KeyApostrophe: "apostrophe",
+	KeyGrave:      "grave",
+	KeyLeftShift:  "lshift",
+	KeyBackslash:  "backslash",
+	KeyZ:          "z",
+	KeyX:          "x",
+	KeyC:          "c",
+	KeyV:          "v",
+	KeyB:          "b",
+	KeyN:          "n",
+	KeyM:          "m",
+	KeyComma:      "comma",
+	KeyDot:        "dot",
+	KeySlash:      "slash",
+	KeyRightShift: "rshift",
+	KeyKPAsterisk: "kpasterisk",
+	KeyLeftAlt:    "lalt",
+	KeySpace:      "space",
+	KeyCapsLock:   "capslock",
+	KeyF1:         "f1",
+	KeyF2:         "f2",
+	KeyF3:         "f3",
+	KeyF4:         "f4",
+	KeyF5:         "f5",
+	KeyF6:         "f6",
+	KeyF7:         "f7",
+	KeyF8:         "f8",
+	KeyF9:         "f9",
+	KeyF10:        "f10",
+	KeyNumLock:    "numlock",
+	KeyScrollLock: "scrolllock",
+	KeyKP7:        "kp7",
+	KeyKP8:        "kp8",
+	KeyKP9:        "kp9",
+	KeyKPMinus:    "kpminus",
+	KeyKP4:        "kp4",
+	KeyKP5:        "kp5",
+	KeyKP6:        "kp6",
+	KeyKPPlus:     "kpplus",
+	KeyKP1:        "kp1",
+	KeyKP2:        "kp2",
+	KeyKP3:        "kp3",
+	KeyKP0:        "kp0",
+	KeyKPDot:      "kpdot",
+	Key102nd:      "102nd",
+	KeyF11:        "f11",
+	KeyF12:        "f12",
+	KeyKPEnter:    "kpenter",
+	KeyRightCtrl:  "rctrl",
+	KeyKPSlash:    "kpslash",
+	KeySysRq:      "sysrq",
+	KeyRightAlt:   "ralt",
+	KeyHome:       "home",
+	KeyUp:         "up",
+	KeyPageUp:     "pageup",
+	KeyLeft:       "left",
+	KeyRight:      "right",
+	KeyEnd:        "end",
+	KeyDown:       "down",
+	KeyPageDown:   "pagedown",
+	KeyInsert:     "insert",
+	KeyDelete:     "delete",
+	KeyPause:      "pause",
+	KeyLeftMeta:   "lmeta",
+	KeyRightMeta:  "rmeta",
+	KeyMenu:       "menu",
+}
+
+var nameToCanonicalKey map[string]uint16
+
+func init() {
+	nameToCanonicalKey = make(map[string]uint16, len(canonicalKeyNames)+32)
+	for code, name := range canonicalKeyNames {
+		nameToCanonicalKey[name] = code
+	}
+	aliases := map[string]uint16{
+		"escape":       KeyEsc,
+		"bs":           KeyBackspace,
+		"return":       KeyEnter,
+		"del":          KeyDelete,
+		"ins":          KeyInsert,
+		"pgup":         KeyPageUp,
+		"pgdn":         KeyPageDown,
+		"caps":         KeyCapsLock,
+		"scroll":       KeyScrollLock,
+		"printscreen":  KeySysRq,
+		"prtsc":        KeySysRq,
+		"apps":         KeyMenu,
+		"leftctrl":     KeyLeftCtrl,
+		"lcontrol":     KeyLeftCtrl,
+		"rightctrl":    KeyRightCtrl,
+		"rcontrol":     KeyRightCtrl,
+		"leftalt":      KeyLeftAlt,
+		"lopt":         KeyLeftAlt,
+		"loption":      KeyLeftAlt,
+		"rightalt":     KeyRightAlt,
+		"ropt":         KeyRightAlt,
+		"roption":      KeyRightAlt,
+		"altgr":        KeyRightAlt,
+		"leftmeta":     KeyLeftMeta,
+		"lcmd":         KeyLeftMeta,
+		"lcommand":     KeyLeftMeta,
+		"lwin":         KeyLeftMeta,
+		"lsuper":       KeyLeftMeta,
+		"rightmeta":    KeyRightMeta,
+		"rcmd":         KeyRightMeta,
+		"rcommand":     KeyRightMeta,
+		"rwin":         KeyRightMeta,
+		"rsuper":       KeyRightMeta,
+		"leftshift":    KeyLeftShift,
+		"rightshift":   KeyRightShift,
+		"tilde":        KeyGrave,
+		"backtick":     KeyGrave,
+		"quote":        KeyApostrophe,
+		"leftbracket":  KeyLeftBrace,
+		"rightbracket": KeyRightBrace,
+		"period":       KeyDot,
+		"equals":       KeyEqual,
+		"dash":         KeyMinus,
+	}
+	for k, v := range aliases {
+		nameToCanonicalKey[k] = v
+	}
+}
+
+// KeyName returns the canonical name for a keycode (or "" if unknown).
+func KeyName(code uint16) string {
+	return canonicalKeyNames[code]
+}
+
+// ParseKeyName parses a canonical key name or common alias into a canonical keycode.
+func ParseKeyName(name string) (uint16, bool) {
+	s := strings.ToLower(strings.TrimSpace(name))
+	code, ok := nameToCanonicalKey[s]
+	return code, ok
+}
+
+func expandModifierGroup(name string) (left, right uint16, isGroup bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "ctrl", "control":
+		return KeyLeftCtrl, KeyRightCtrl, true
+	case "alt", "opt", "option":
+		return KeyLeftAlt, KeyRightAlt, true
+	case "meta", "cmd", "command", "win", "super":
+		return KeyLeftMeta, KeyRightMeta, true
+	case "shift":
+		return KeyLeftShift, KeyRightShift, true
+	default:
+		return 0, 0, false
+	}
+}
+
+// ParseKeyMapSpec parses presets (mac, mac-pos, none) and comma-separated rules
+// (`A<->B`, `A<>B`, `A=B`, `A->B`, `A:B`) into a normalized canonical name map.
+func ParseKeyMapSpec(spec string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return nil, nil
+	}
+	low := strings.ToLower(trimmed)
+	switch low {
+	case "none", "clear", "off":
+		return nil, nil
+	}
+
+	out := make(map[string]string)
+	setPair := func(src, dst uint16) {
+		sk := canonicalKeyNames[src]
+		dk := canonicalKeyNames[dst]
+		if sk != "" && dk != "" {
+			out[sk] = dk
+		}
+	}
+	for _, rawTok := range strings.Split(trimmed, ",") {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" {
+			continue
+		}
+		tokLow := strings.ToLower(tok)
+		switch tokLow {
+		case "none", "clear", "off":
+			out = make(map[string]string)
+			continue
+		case "mac", "win-to-mac", "mac-to-win", "swap-cmd-ctrl":
+			setPair(KeyLeftCtrl, KeyLeftMeta)
+			setPair(KeyLeftMeta, KeyLeftCtrl)
+			setPair(KeyRightCtrl, KeyRightMeta)
+			setPair(KeyRightMeta, KeyRightCtrl)
+			continue
+		case "mac-pos", "swap-alt-meta", "swap-opt-cmd", "win-alt-meta":
+			setPair(KeyLeftAlt, KeyLeftMeta)
+			setPair(KeyLeftMeta, KeyLeftAlt)
+			setPair(KeyRightAlt, KeyRightMeta)
+			setPair(KeyRightMeta, KeyRightAlt)
+			continue
+		}
+
+		var lhs, rhs string
+		var swap bool
+		switch {
+		case strings.Contains(tok, "<->"):
+			parts := strings.SplitN(tok, "<->", 2)
+			lhs, rhs, swap = parts[0], parts[1], true
+		case strings.Contains(tok, "<>"):
+			parts := strings.SplitN(tok, "<>", 2)
+			lhs, rhs, swap = parts[0], parts[1], true
+		case strings.Contains(tok, "->"):
+			parts := strings.SplitN(tok, "->", 2)
+			lhs, rhs = parts[0], parts[1]
+		case strings.Contains(tok, "="):
+			parts := strings.SplitN(tok, "=", 2)
+			lhs, rhs = parts[0], parts[1]
+		case strings.Contains(tok, ":"):
+			parts := strings.SplitN(tok, ":", 2)
+			lhs, rhs = parts[0], parts[1]
+		default:
+			return nil, fmt.Errorf("invalid keymap token %q (expected preset or A=B / A<->B)", tok)
+		}
+
+		lgL, lgR, lgOK := expandModifierGroup(lhs)
+		rgL, rgR, rgOK := expandModifierGroup(rhs)
+		if swap {
+			if lgOK && rgOK {
+				setPair(lgL, rgL)
+				setPair(rgL, lgL)
+				setPair(lgR, rgR)
+				setPair(rgR, lgR)
+				continue
+			}
+			if lgOK || rgOK {
+				return nil, fmt.Errorf("ambiguous swap rule %q: specify left/right key (e.g. lctrl<->capslock)", tok)
+			}
+			lc, ok1 := ParseKeyName(lhs)
+			if !ok1 {
+				return nil, fmt.Errorf("unknown key name %q in rule %q", strings.TrimSpace(lhs), tok)
+			}
+			rc, ok2 := ParseKeyName(rhs)
+			if !ok2 {
+				return nil, fmt.Errorf("unknown key name %q in rule %q", strings.TrimSpace(rhs), tok)
+			}
+			setPair(lc, rc)
+			setPair(rc, lc)
+			continue
+		}
+
+		if lgOK && rgOK {
+			setPair(lgL, rgL)
+			setPair(lgR, rgR)
+			continue
+		}
+		if lgOK {
+			rc, ok2 := ParseKeyName(rhs)
+			if !ok2 {
+				return nil, fmt.Errorf("unknown key name %q in rule %q", strings.TrimSpace(rhs), tok)
+			}
+			setPair(lgL, rc)
+			setPair(lgR, rc)
+			continue
+		}
+		if rgOK {
+			lc, ok1 := ParseKeyName(lhs)
+			if !ok1 {
+				return nil, fmt.Errorf("unknown key name %q in rule %q", strings.TrimSpace(lhs), tok)
+			}
+			setPair(lc, rgL)
+			continue
+		}
+		lc, ok1 := ParseKeyName(lhs)
+		if !ok1 {
+			return nil, fmt.Errorf("unknown key name %q in rule %q", strings.TrimSpace(lhs), tok)
+		}
+		rc, ok2 := ParseKeyName(rhs)
+		if !ok2 {
+			return nil, fmt.Errorf("unknown key name %q in rule %q", strings.TrimSpace(rhs), tok)
+		}
+		setPair(lc, rc)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// ValidateKeyMap validates and canonicalizes a structured key name mapping.
+func ValidateKeyMap(m map[string]string) (map[string]string, error) {
+	if len(m) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		kc, ok1 := ParseKeyName(k)
+		if !ok1 {
+			return nil, fmt.Errorf("unknown source key %q in key_map", k)
+		}
+		vc, ok2 := ParseKeyName(v)
+		if !ok2 {
+			return nil, fmt.Errorf("unknown target key %q in key_map", v)
+		}
+		out[canonicalKeyNames[kc]] = canonicalKeyNames[vc]
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// CompileKeyMap compiles a canonical key name map into a fast keycode lookup table.
+func CompileKeyMap(m map[string]string) map[uint16]uint16 {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[uint16]uint16, len(m))
+	for k, v := range m {
+		kc, ok1 := ParseKeyName(k)
+		vc, ok2 := ParseKeyName(v)
+		if ok1 && ok2 {
+			out[kc] = vc
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// FormatKeyMap returns a deterministic sorted representation of m (e.g. "capslock=lctrl,lalt=lmeta").
+func FormatKeyMap(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+m[k])
+	}
+	return strings.Join(parts, ",")
+}
+
+// ApplyKeyMap applies explicit per-key remaps first (overriding swapCmdCtrl so a key
+// is never double-swapped), falling back to ApplySwapCmdCtrl.
+func ApplyKeyMap(code uint16, swapCmdCtrl bool, keyMap map[uint16]uint16) uint16 {
+	if len(keyMap) > 0 {
+		if mapped, ok := keyMap[code]; ok {
+			return mapped
+		}
+	}
+	return ApplySwapCmdCtrl(code, swapCmdCtrl)
 }

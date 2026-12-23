@@ -95,14 +95,20 @@ func (c *winClipHelperClient) isProcessAlive() bool {
 }
 
 func readJSONLine(br *bufio.Reader, out any) error {
-	line, err := br.ReadBytes('\n')
-	if err != nil {
-		return err
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > winClipMaxLineBytes {
+			return errors.New("clipboard RPC line exceeds max size")
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return json.Unmarshal(buf, out)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return err
+		}
 	}
-	if len(line) > winClipMaxLineBytes {
-		return errors.New("clipboard RPC line exceeds max size")
-	}
-	return json.Unmarshal(line, out)
 }
 
 func writeJSONLine(conn net.Conn, v any) error {
@@ -316,6 +322,9 @@ func (w *winClipboard) callUserSessionHelper(req winClipHelperPayload) (winClipH
 
 	w.helperMu.Lock()
 	defer w.helperMu.Unlock()
+	if w.closed.Load() {
+		return winClipHelperPayload{}, errors.New("clipboard closed")
+	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if w.helper == nil || w.helper.sessionID != sid || !w.helper.isProcessAlive() {

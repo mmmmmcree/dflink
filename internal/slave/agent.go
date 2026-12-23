@@ -51,17 +51,17 @@ type Options struct {
 
 // StatusSnapshot is returned by GET /v1/status on the Slave IPC server.
 type StatusSnapshot struct {
-	NodeID          string                 `json:"node_id"`
-	Name            string                 `json:"name"`
-	OS              string                 `json:"os"`
-	Version         string                 `json:"version,omitempty"`
-	Fingerprint     string                 `json:"fingerprint"`
-	ListenAddr      string                 `json:"listen_addr"`
-	ControlPort     int                    `json:"control_port"`
-	DiscoveryPort   int                    `json:"discovery_port"`
-	ScreenWidth     int                    `json:"screen_width"`
-	ScreenHeight    int                    `json:"screen_height"`
-	CoordScale      float64                `json:"coord_scale,omitempty"`
+	NodeID           string                 `json:"node_id"`
+	Name             string                 `json:"name"`
+	OS               string                 `json:"os"`
+	Version          string                 `json:"version,omitempty"`
+	Fingerprint      string                 `json:"fingerprint"`
+	ListenAddr       string                 `json:"listen_addr"`
+	ControlPort      int                    `json:"control_port"`
+	DiscoveryPort    int                    `json:"discovery_port"`
+	ScreenWidth      int                    `json:"screen_width"`
+	ScreenHeight     int                    `json:"screen_height"`
+	CoordScale       float64                `json:"coord_scale,omitempty"`
 	InputReady       bool                   `json:"input_ready"`
 	Elevated         *bool                  `json:"elevated,omitempty"`
 	System           *bool                  `json:"system,omitempty"`
@@ -71,8 +71,8 @@ type StatusSnapshot struct {
 	ConnectedMaster  string                 `json:"connected_master,omitempty"`
 	RemoteControlled bool                   `json:"remote_controlled,omitempty"`
 	PairingActive    bool                   `json:"pairing_active"`
-	PairingExpires  string                 `json:"pairing_expires,omitempty"`
-	TrustedMasters  []config.TrustedMaster `json:"trusted_masters"`
+	PairingExpires   string                 `json:"pairing_expires,omitempty"`
+	TrustedMasters   []config.TrustedMaster `json:"trusted_masters"`
 }
 
 // PairStartResponse is returned by POST /v1/pair/start.
@@ -88,11 +88,11 @@ type Agent struct {
 	logger    *log.Logger
 	id        *crypto.Identity
 
-	mu             sync.Mutex
-	cfg            *config.SlaveConfig
-	pairToken      string
-	pairExpiry     time.Time
-	pairFailures   int
+	mu               sync.Mutex
+	cfg              *config.SlaveConfig
+	pairToken        string
+	pairExpiry       time.Time
+	pairFailures     int
 	activeSess       *tunnel.Session
 	activeMasterID   string
 	activeEnterSeq   uint64
@@ -106,10 +106,8 @@ type Agent struct {
 	clipNote         string
 	closed           bool
 
-	clipWriteMu        sync.Mutex
-	pendingClipText    string
-	hasPendingClipText bool
-	clipWriteRunning   bool
+	clipWriter kvm.AsyncTextWriter
+	masterIPC  ipc.CoLocatedCaller
 
 	resetMu          sync.Mutex
 	leaveInFlight    atomic.Bool
@@ -158,13 +156,13 @@ func New(opts Options) (*Agent, error) {
 		clip = kvm.NewClipboardForDir(cfgDir)
 	}
 	return &Agent{
-		configDir:  cfgDir,
-		opts:       opts,
-		logger:     logger,
-		id:         id,
-		cfg:        cfg,
-		injector:   inj,
-		clipboard:  clip,
+		configDir:   cfgDir,
+		opts:        opts,
+		logger:      logger,
+		id:          id,
+		cfg:         cfg,
+		injector:    inj,
+		clipboard:   clip,
 		preAuthSem:  make(chan struct{}, maxPreAuthConns),
 		fileXferSem: make(chan struct{}, maxFileXferConns),
 		clipCache:   filexfer.NewClipCache(config.ClipCacheDir(cfgDir)),
@@ -404,28 +402,28 @@ func (a *Agent) Status() StatusSnapshot {
 		pairExp = a.pairExpiry.Format(time.RFC3339)
 	}
 	return StatusSnapshot{
-		NodeID:          a.id.NodeID,
-		Name:            a.cfg.Name,
-		OS:              runtime.GOOS,
-		Version:         version.String(),
-		Fingerprint:     a.id.Fingerprint,
-		ListenAddr:      a.cfg.ListenAddr,
-		ControlPort:     a.controlPort,
-		DiscoveryPort:   a.cfg.DiscoveryPort,
-		ScreenWidth:     b.W,
-		ScreenHeight:    b.H,
-		CoordScale:      a.injector.CoordScale(),
-		InputReady:      a.inputReady,
-		Elevated:        elev,
-		System:          sys,
-		InputError:      inputErr,
-		ClipStatus:      a.clipNote,
+		NodeID:           a.id.NodeID,
+		Name:             a.cfg.Name,
+		OS:               runtime.GOOS,
+		Version:          version.String(),
+		Fingerprint:      a.id.Fingerprint,
+		ListenAddr:       a.cfg.ListenAddr,
+		ControlPort:      a.controlPort,
+		DiscoveryPort:    a.cfg.DiscoveryPort,
+		ScreenWidth:      b.W,
+		ScreenHeight:     b.H,
+		CoordScale:       a.injector.CoordScale(),
+		InputReady:       a.inputReady,
+		Elevated:         elev,
+		System:           sys,
+		InputError:       inputErr,
+		ClipStatus:       a.clipNote,
 		MasterConnected:  a.activeSess != nil && !a.activeSess.IsClosed(),
 		ConnectedMaster:  a.activeMasterID,
 		RemoteControlled: a.remoteControlled,
 		PairingActive:    pairActive,
-		PairingExpires:  pairExp,
-		TrustedMasters:  append([]config.TrustedMaster(nil), a.cfg.TrustedMasters...),
+		PairingExpires:   pairExp,
+		TrustedMasters:   append([]config.TrustedMaster(nil), a.cfg.TrustedMasters...),
 	}
 }
 
@@ -455,19 +453,13 @@ func (a *Agent) notifyLocalMasterRelease() {
 		a.opts.ReleaseLocalMaster()
 		return
 	}
-	if a.configDir == "" || a.opts.DisableIPC {
+	if a.opts.DisableIPC {
 		return
 	}
-	cli, err := ipc.NewClient(a.configDir, "master")
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
 	var resp struct {
 		ActiveFocus string `json:"active_focus"`
 	}
-	if err := cli.Post(ctx, "/v1/focus", map[string]any{"target": "local", "only_if_remote": true}, &resp); err == nil {
+	if ok, _ := a.masterIPC.Post(a.configDir, "master", "/v1/focus", map[string]any{"target": "local", "only_if_remote": true}, &resp); ok {
 		a.logger.Printf("released co-located master focus -> %s", resp.ActiveFocus)
 	}
 }
@@ -503,29 +495,39 @@ func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 	if !a.leaveInFlight.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
-		defer a.leaveInFlight.Store(false)
-		a.mu.Lock()
-		a.remoteControlled = false
-		sess := a.activeSess
-		seq := a.activeEnterSeq
-		clipSync := a.cfg.ClipboardSync
-		a.mu.Unlock()
+	// Snapshot sess/seq and clear remoteControlled synchronously under a.mu so a
+	// rapid re-enter cannot make the leave goroutine send the new session's seq.
+	a.mu.Lock()
+	a.remoteControlled = false
+	sess := a.activeSess
+	seq := a.activeEnterSeq
+	clipSync := a.cfg.ClipboardSync
+	a.mu.Unlock()
 
-		_ = a.injector.ReleaseAll()
-		if sess == nil || sess.IsClosed() {
+	if a.inputQ != nil {
+		a.inputQ.EnqueueReleaseAll()
+	}
+	go func(s *tunnel.Session, leaveSeq uint64, doClip bool) {
+		defer a.leaveInFlight.Store(false)
+		if s == nil || s.IsClosed() {
+			if a.inputQ == nil {
+				_ = a.injector.ReleaseAll()
+			}
 			return
 		}
 		a.logger.Printf("leave edge=%s pos=%.2f", edge, normPos)
-		_ = sess.SendLeave(proto.LeaveMsg{Edge: string(edge), Pos: normPos, Seq: seq})
-
-		if clipSync && a.clipSyncInFlight.CompareAndSwap(false, true) {
-			go func(s *tunnel.Session) {
-				defer a.clipSyncInFlight.Store(false)
-				a.syncClipboardToMaster(s)
-			}(sess)
+		_ = s.SendLeave(proto.LeaveMsg{Edge: string(edge), Pos: normPos, Seq: leaveSeq})
+		if a.inputQ == nil {
+			_ = a.injector.ReleaseAll()
 		}
-	}()
+
+		if doClip && a.clipSyncInFlight.CompareAndSwap(false, true) {
+			go func(cur *tunnel.Session) {
+				defer a.clipSyncInFlight.Store(false)
+				a.syncClipboardToMaster(cur)
+			}(s)
+		}
+	}(sess, seq, clipSync)
 }
 
 func (a *Agent) setClipNote(note string) {
@@ -541,33 +543,9 @@ func (a *Agent) getClipNote() string {
 }
 
 func (a *Agent) enqueueClipboardWriteText(text string) {
-	a.clipWriteMu.Lock()
-	a.pendingClipText = text
-	a.hasPendingClipText = true
-	if a.clipWriteRunning {
-		a.clipWriteMu.Unlock()
-		return
-	}
-	a.clipWriteRunning = true
-	a.clipWriteMu.Unlock()
-
-	go func() {
-		for {
-			a.clipWriteMu.Lock()
-			if !a.hasPendingClipText {
-				a.clipWriteRunning = false
-				a.clipWriteMu.Unlock()
-				return
-			}
-			t := a.pendingClipText
-			a.pendingClipText = ""
-			a.hasPendingClipText = false
-			a.clipWriteMu.Unlock()
-			if err := a.clipboard.WriteText(t); err != nil {
-				a.logger.Printf("clipboard write text failed: %v", err)
-			}
-		}
-	}()
+	a.clipWriter.Enqueue(text, a.clipboard.WriteText, func(err error) {
+		a.logger.Printf("clipboard write text failed: %v", err)
+	})
 }
 
 func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
@@ -630,6 +608,12 @@ func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 		if text == lastText && len(lastPaths) == 0 {
 			return
 		}
+		if err := sess.SendClipboard(text); err != nil {
+			note := fmt.Sprintf("clipboard text sync failed: %v", err)
+			a.setClipNote(note)
+			a.logger.Printf("%s", note)
+			return
+		}
 		a.mu.Lock()
 		a.lastClipPaths = nil
 		a.lastClipSig = ""
@@ -637,7 +621,6 @@ func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 		a.clipNote = ""
 		a.mu.Unlock()
 		a.logger.Printf("synced clipboard text (%d bytes) to master", len(text))
-		_ = sess.SendClipboard(text)
 	}
 }
 
@@ -997,7 +980,11 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	var resetErr error
 	if hello.HardReset {
 		a.resetMu.Lock()
-		resetErr = a.injector.Reset(ctx)
+		if a.inputQ != nil {
+			resetErr = a.inputQ.EnqueueReset(ctx)
+		} else {
+			resetErr = a.injector.Reset(ctx)
+		}
 		a.resetMu.Unlock()
 		a.mu.Lock()
 		if resetErr != nil {
@@ -1009,7 +996,11 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		}
 		a.mu.Unlock()
 	} else {
-		_ = a.injector.ReleaseAll()
+		if a.inputQ != nil {
+			a.inputQ.EnqueueReleaseAll()
+		} else {
+			_ = a.injector.ReleaseAll()
+		}
 	}
 
 	b := a.injector.ScreenBounds()
@@ -1060,6 +1051,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 				NormPos:      msg.Pos,
 				LeaveEdges:   leaveEdges,
 				SwapCmdCtrl:  msg.SwapCmdCtrl,
+				KeyMap:       kvm.CompileKeyMap(msg.KeyMap),
 				MouseScale:   msg.MouseScale,
 				ScrollScale:  msg.ScrollScale,
 				InvertScroll: msg.InvertScroll,
@@ -1075,6 +1067,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			cfg := kvm.InjectorConfig{
 				LeaveEdges:   leaveEdges,
 				SwapCmdCtrl:  msg.SwapCmdCtrl,
+				KeyMap:       kvm.CompileKeyMap(msg.KeyMap),
 				MouseScale:   msg.MouseScale,
 				ScrollScale:  msg.ScrollScale,
 				InvertScroll: msg.InvertScroll,
@@ -1131,7 +1124,12 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		OnCmdReset: func(msg proto.CmdResetMsg) proto.CmdResultMsg {
 			a.logger.Printf("received CMD_RESET (hard=%v)", msg.Hard)
 			a.resetMu.Lock()
-			err := a.injector.Reset(ctx)
+			var err error
+			if a.inputQ != nil {
+				err = a.inputQ.EnqueueReset(ctx)
+			} else {
+				err = a.injector.Reset(ctx)
+			}
 			a.resetMu.Unlock()
 			a.mu.Lock()
 			if err != nil {

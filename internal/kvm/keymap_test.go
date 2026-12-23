@@ -1,6 +1,10 @@
 package kvm
 
-import "testing"
+import (
+	"sync"
+	"testing"
+	"time"
+)
 
 func TestKeymapRoundTripsAndSwap(t *testing.T) {
 	for canon, spec := range canonicalToWinScan {
@@ -76,5 +80,96 @@ func TestRectEdgeMath(t *testing.T) {
 	}
 	if OppositeEdge(EdgeLeft) != EdgeRight || OppositeEdge(EdgeUp) != EdgeDown {
 		t.Fatalf("OppositeEdge mismatch")
+	}
+}
+
+func TestKeyMapPresetsRulesAndPriority(t *testing.T) {
+	if got := MacKeyToCanonical(107); got != KeyScrollLock {
+		t.Fatalf("expected mac keycode 107 -> KeyScrollLock, got %d", got)
+	}
+
+	// Preset: mac (semantic Ctrl <-> Cmd)
+	macMap, err := ParseKeyMapSpec("mac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiledMac := CompileKeyMap(macMap)
+	if ApplyKeyMap(KeyLeftCtrl, false, compiledMac) != KeyLeftMeta || ApplyKeyMap(KeyLeftMeta, false, compiledMac) != KeyLeftCtrl {
+		t.Fatalf("mac preset failed: %+v", macMap)
+	}
+
+	// Preset: mac-pos (physical thumb Alt/Opt <-> Cmd/Meta) + custom rule
+	combo, err := ParseKeyMapSpec("mac-pos,capslock=ctrl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiledCombo := CompileKeyMap(combo)
+	if ApplyKeyMap(KeyLeftAlt, false, compiledCombo) != KeyLeftMeta ||
+		ApplyKeyMap(KeyLeftMeta, false, compiledCombo) != KeyLeftAlt ||
+		ApplyKeyMap(KeyCapsLock, false, compiledCombo) != KeyLeftCtrl {
+		t.Fatalf("combo keymap failed: %+v", combo)
+	}
+	// Explicit keyMap entry overrides swapCmdCtrl so keys are never double-swapped.
+	if ApplyKeyMap(KeyLeftMeta, true, compiledCombo) != KeyLeftAlt {
+		t.Fatalf("expected explicit key_map to override swapCmdCtrl")
+	}
+
+	// Clearing preset
+	if cleared, err := ParseKeyMapSpec("none"); err != nil || cleared != nil {
+		t.Fatalf("expected nil map for none, got (%+v, %v)", cleared, err)
+	}
+
+	// Invalid key name rejected
+	if _, err := ParseKeyMapSpec("bogus=lctrl"); err == nil {
+		t.Fatalf("expected error on unknown key name")
+	}
+}
+
+func TestEdgeMaskStateAndAsyncTextWriter(t *testing.T) {
+	var em EdgeMaskState
+	if em.Active() != AllEdgesMask {
+		t.Fatalf("expected default AllEdgesMask, got %#x", em.Active())
+	}
+	em.Set(EdgeBit(EdgeLeft))
+	if em.Active() != EdgeBit(EdgeLeft) {
+		t.Fatalf("expected EdgeLeft mask, got %#x", em.Active())
+	}
+
+	var aw AsyncTextWriter
+	var mu sync.Mutex
+	var got []string
+	done := make(chan struct{})
+	started := make(chan struct{})
+	aw.Enqueue("first", func(s string) error {
+		close(started)
+		time.Sleep(40 * time.Millisecond)
+		mu.Lock()
+		got = append(got, s)
+		mu.Unlock()
+		return nil
+	}, nil)
+	<-started
+	aw.Enqueue("stale", func(s string) error {
+		mu.Lock()
+		got = append(got, s)
+		mu.Unlock()
+		return nil
+	}, nil)
+	aw.Enqueue("latest", func(s string) error {
+		mu.Lock()
+		got = append(got, s)
+		mu.Unlock()
+		close(done)
+		return nil
+	}, nil)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AsyncTextWriter")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0] != "first" || got[1] != "latest" {
+		t.Fatalf("expected coalesced writes [first latest], got %v", got)
 	}
 }

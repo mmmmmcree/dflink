@@ -1,6 +1,7 @@
 package kvm
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -34,5 +35,23 @@ func TestFileURIListRoundTrip(t *testing.T) {
 	reparsed := parseFileURIList(formatted)
 	if len(reparsed) != 2 || !strings.HasSuffix(filepath.ToSlash(reparsed[0]), "/tmp/my file.txt") || !strings.HasSuffix(filepath.ToSlash(reparsed[1]), "/tmp/测试.bin") {
 		t.Fatalf("unexpected reparsed URI list: %#v", reparsed)
+	}
+
+	// GTK x-special/gnome-copied-files round-trip
+	gnome := formatGnomeCopiedFiles([]string{"/tmp/gtk file.txt"})
+	if !strings.HasPrefix(gnome, "copy\nfile:///") {
+		t.Fatalf("unexpected gnome-copied-files format: %q", gnome)
+	}
+	gp := parseFileURIList(gnome)
+	if len(gp) != 1 || !strings.HasSuffix(filepath.ToSlash(gp[0]), "/tmp/gtk file.txt") {
+		t.Fatalf("unexpected parsed gnome-copied-files: %#v", gp)
+	}
+
+	// Local hostname URI should be accepted.
+	if host, err := os.Hostname(); err == nil && host != "" {
+		hp := parseFileURIList("file://" + host + "/tmp/local.txt\n")
+		if len(hp) != 1 || hp[0] != filepath.FromSlash("/tmp/local.txt") {
+			t.Fatalf("expected local hostname URI accepted, got %#v", hp)
+		}
 	}
 }

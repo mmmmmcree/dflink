@@ -1,8 +1,12 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
+
+	"dflink/internal/ipc"
 )
 
 // Options configures background service installation.
@@ -20,6 +24,31 @@ func validateRole(role string) (string, error) {
 		return "", fmt.Errorf("invalid role %q (expected master or slave)", role)
 	}
 	return r, nil
+}
+
+func sendIPCShutdown(role, configDir string) {
+	if configDir == "" {
+		return
+	}
+	cli, cerr := ipc.NewClient(configDir, role)
+	if cerr != nil {
+		return
+	}
+	var out map[string]bool
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	_ = cli.Post(ctx, "/v1/shutdown", map[string]any{}, &out)
+	cancel()
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		var st map[string]any
+		pctx, pcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		gerr := cli.Get(pctx, "/v1/status", &st)
+		pcancel()
+		if gerr != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // Each platform file implements:

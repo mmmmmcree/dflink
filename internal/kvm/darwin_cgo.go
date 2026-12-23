@@ -7,11 +7,12 @@ package kvm
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <ApplicationServices/ApplicationServices.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
 extern void goMacMouseEvent(int kind, double x, double y, double dx, double dy, int button, int down);
-extern void goMacKeyEvent(int keycode, int down, uint64_t flags);
+extern int goMacKeyEvent(int keycode, int down, uint64_t flags);
 extern void goMacFlagsChanged(int keycode, uint64_t flags);
 
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
@@ -19,7 +20,31 @@ static CFMachPortRef gTap = NULL;
 static CFRunLoopRef gRunLoop = NULL;
 static _Atomic int gRemoteActive = 0;
 static int gCursorHidden = 0;
+static int gBgCursorEnabled = 0;
 static int64_t gInjectedTag = 0x44464C4B; // "DFLK"
+
+// Dynamically enable cursor hiding for headless/background LaunchAgent processes
+// without hard-linking private CoreGraphics symbols.
+static void enableBackgroundCursorControl(void) {
+    if (gBgCursorEnabled) return;
+    typedef int (*cgsMainConnIDFn)(void);
+    typedef int (*cgsSetConnPropFn)(int cid, int targetCid, CFStringRef key, CFTypeRef value);
+    cgsMainConnIDFn mainConnID = (cgsMainConnIDFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+    cgsSetConnPropFn setConnProp = (cgsSetConnPropFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+    if (mainConnID && setConnProp) {
+        int cid = mainConnID();
+        CFStringRef key = CFStringCreateWithCString(NULL, "SetsCursorInBackground", kCFStringEncodingUTF8);
+        if (key) {
+            setConnProp(cid, cid, key, kCFBooleanTrue);
+            CFRelease(key);
+        }
+    }
+    gBgCursorEnabled = 1;
+}
+
+static int isMacAccessibilityTrusted(void) {
+    return AXIsProcessTrusted() ? 1 : 0;
+}
 
 static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *userInfo) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
@@ -73,20 +98,29 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
             break;
         }
         case kCGEventScrollWheel: {
-            double dy = CGEventGetDoubleValueField(event, kCGScrollWheelEventDeltaAxis1);
-            double dx = CGEventGetDoubleValueField(event, kCGScrollWheelEventDeltaAxis2);
-            goMacMouseEvent(2, pt.x, pt.y, dx, dy, 0, 0);
+            int64_t isCont = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous);
+            if (isCont) {
+                double dy = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis1);
+                double dx = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis2);
+                goMacMouseEvent(3, pt.x, pt.y, dx, dy, 0, 0);
+            } else {
+                double dy = CGEventGetDoubleValueField(event, kCGScrollWheelEventDeltaAxis1);
+                double dx = CGEventGetDoubleValueField(event, kCGScrollWheelEventDeltaAxis2);
+                goMacMouseEvent(2, pt.x, pt.y, dx, dy, 0, 0);
+            }
             if (remote) return NULL;
             break;
         }
-        case kCGEventKeyDown:
-            goMacKeyEvent((int)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), 1, (uint64_t)CGEventGetFlags(event));
-            if (remote) return NULL;
+        case kCGEventKeyDown: {
+            int swallow = goMacKeyEvent((int)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), 1, (uint64_t)CGEventGetFlags(event));
+            if (swallow || remote) return NULL;
             break;
-        case kCGEventKeyUp:
-            goMacKeyEvent((int)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), 0, (uint64_t)CGEventGetFlags(event));
-            if (remote) return NULL;
+        }
+        case kCGEventKeyUp: {
+            int swallow = goMacKeyEvent((int)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), 0, (uint64_t)CGEventGetFlags(event));
+            if (swallow || remote) return NULL;
             break;
+        }
         case kCGEventFlagsChanged:
             goMacFlagsChanged((int)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), (uint64_t)CGEventGetFlags(event));
             if (remote) return NULL;
@@ -159,6 +193,7 @@ static void postMacMouseMove(double x, double y, double dx, double dy, int heldB
     else if (heldButton == 2) { t = kCGEventRightMouseDragged; b = kCGMouseButtonRight; }
     else if (heldButton >= 3) { t = kCGEventOtherMouseDragged; b = (CGMouseButton)(heldButton - 1); }
     CGEventRef e = CGEventCreateMouseEvent(NULL, t, CGPointMake(x, y), b);
+    if (!e) return;
     CGEventSetDoubleValueField(e, kCGMouseEventDeltaX, dx);
     CGEventSetDoubleValueField(e, kCGMouseEventDeltaY, dy);
     CGEventSetFlags(e, (CGEventFlags)flags);
@@ -173,12 +208,35 @@ static void warpAndShowMacCursor(double x, double y) {
     postMacMouseMove(x, y, 1, 0, 0, 0);
 }
 
+static void getMacPrimaryBounds(int *x, int *y, int *w, int *h) {
+    CGRect r = CGDisplayBounds(CGMainDisplayID());
+    *x = (int)r.origin.x; *y = (int)r.origin.y; *w = (int)r.size.width; *h = (int)r.size.height;
+}
+
+static void getMacUnionBounds(int *x, int *y, int *w, int *h) {
+    CGDirectDisplayID ids[16];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess || count == 0) {
+        getMacPrimaryBounds(x, y, w, h);
+        return;
+    }
+    CGRect u = CGDisplayBounds(ids[0]);
+    for (uint32_t i = 1; i < count; i++) {
+        u = CGRectUnion(u, CGDisplayBounds(ids[i]));
+    }
+    *x = (int)u.origin.x; *y = (int)u.origin.y; *w = (int)u.size.width; *h = (int)u.size.height;
+}
+
 static void setMacRemoteCapture(int active, int doWarp, double wx, double wy) {
     atomic_store(&gRemoteActive, active);
     double tx = wx, ty = wy;
     int redraw = 0;
     pthread_mutex_lock(&gLock);
     if (active) {
+        enableBackgroundCursorControl();
+        int px, py, pw, ph;
+        getMacPrimaryBounds(&px, &py, &pw, &ph);
+        CGWarpMouseCursorPosition(CGPointMake((double)(px + pw / 2), (double)(py + ph / 2)));
         CGAssociateMouseAndMouseCursorPosition(false);
         if (!gCursorHidden) {
             CGDisplayHideCursor(CGMainDisplayID());
@@ -199,24 +257,8 @@ static void setMacRemoteCapture(int active, int doWarp, double wx, double wy) {
     }
     pthread_mutex_unlock(&gLock);
     if (redraw) {
-        // Force WindowServer to immediately redraw/unhide the cursor after returning local.
         postMacMouseMove(tx, ty, 0, 0, 0, 0);
     }
-}
-
-static void getMacUnionBounds(int *x, int *y, int *w, int *h) {
-    CGDirectDisplayID ids[16];
-    uint32_t count = 0;
-    if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess || count == 0) {
-        CGRect r = CGDisplayBounds(CGMainDisplayID());
-        *x = (int)r.origin.x; *y = (int)r.origin.y; *w = (int)r.size.width; *h = (int)r.size.height;
-        return;
-    }
-    CGRect u = CGDisplayBounds(ids[0]);
-    for (uint32_t i = 1; i < count; i++) {
-        u = CGRectUnion(u, CGDisplayBounds(ids[i]));
-    }
-    *x = (int)u.origin.x; *y = (int)u.origin.y; *w = (int)u.size.width; *h = (int)u.size.height;
 }
 
 static void postMacMouseButton(double x, double y, int button, int down, int clickCount, uint64_t flags) {
@@ -226,6 +268,7 @@ static void postMacMouseButton(double x, double y, int button, int down, int cli
     else if (button == 2) { t = down ? kCGEventRightMouseDown : kCGEventRightMouseUp; b = kCGMouseButtonRight; }
     else { t = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp; b = (CGMouseButton)(button - 1); }
     CGEventRef e = CGEventCreateMouseEvent(NULL, t, CGPointMake(x, y), b);
+    if (!e) return;
     CGEventSetIntegerValueField(e, kCGMouseEventClickState, (int64_t)clickCount);
     CGEventSetFlags(e, (CGEventFlags)flags);
     CGEventSetIntegerValueField(e, kCGEventSourceUserData, gInjectedTag);
@@ -235,6 +278,7 @@ static void postMacMouseButton(double x, double y, int button, int down, int cli
 
 static void postMacScroll(int dx, int dy, uint64_t flags) {
     CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
+    if (!e) return;
     CGEventSetFlags(e, (CGEventFlags)flags);
     CGEventSetIntegerValueField(e, kCGEventSourceUserData, gInjectedTag);
     CGEventPost(kCGHIDEventTap, e);
@@ -243,6 +287,7 @@ static void postMacScroll(int dx, int dy, uint64_t flags) {
 
 static void postMacKey(int keycode, int down, uint64_t flags) {
     CGEventRef e = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, down != 0);
+    if (!e) return;
     CGEventSetFlags(e, (CGEventFlags)flags);
     CGEventSetIntegerValueField(e, kCGEventSourceUserData, gInjectedTag);
     CGEventPost(kCGHIDEventTap, e);
@@ -251,6 +296,7 @@ static void postMacKey(int keycode, int down, uint64_t flags) {
 
 static void postMacFlagsChanged(int keycode, uint64_t flags) {
     CGEventRef e = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, true);
+    if (!e) return;
     CGEventSetType(e, kCGEventFlagsChanged);
     CGEventSetFlags(e, (CGEventFlags)flags);
     CGEventSetIntegerValueField(e, kCGEventSourceUserData, gInjectedTag);
@@ -271,10 +317,14 @@ import (
 )
 
 const (
-	macReturnCooldownMs     = 300
-	macLeaveRetryCooldownMs = 250
+	macReturnCooldownMs     = 60
+	macEdgeHitCooldownMs    = 80
+	macLeaveRetryCooldownMs = 120
 	macIdleResyncMs         = 1000
-	macEdgeWarpInset        = 16
+	macEdgeWarpInset        = 6
+	macMaxOvershootPx       = 120
+	macStuckWallMinPush     = 180.0
+	macStuckWallMinMs       = 450
 
 	macDevLCtrlMask  = 0x0001
 	macDevLShiftMask = 0x0002
@@ -285,22 +335,91 @@ const (
 	macDevRAltMask   = 0x0040
 	macDevRCtrlMask  = 0x2000
 	macDevAnyModMask = 0x207F
+
+	macFlagAlphaShift = uint64(C.kCGEventFlagMaskAlphaShift)
+	macFlagShift      = uint64(C.kCGEventFlagMaskShift)
+	macFlagControl    = uint64(C.kCGEventFlagMaskControl)
+	macFlagAlternate  = uint64(C.kCGEventFlagMaskAlternate)
+	macFlagCommand    = uint64(C.kCGEventFlagMaskCommand)
 )
+
+// Pure Go-typed bridge helpers shared with inject_darwin_cgo.go.
+func macUnionRect() Rect {
+	var x, y, w, h C.int
+	C.getMacUnionBounds(&x, &y, &w, &h)
+	return Rect{X: int(x), Y: int(y), W: int(w), H: int(h)}
+}
+
+func macPrimaryRect() Rect {
+	var x, y, w, h C.int
+	C.getMacPrimaryBounds(&x, &y, &w, &h)
+	return Rect{X: int(x), Y: int(y), W: int(w), H: int(h)}
+}
+
+func macCursorPos() (float64, float64, bool) {
+	var gx, gy C.double
+	if C.getMacCursorPos(&gx, &gy) == 0 {
+		return 0, 0, false
+	}
+	return float64(gx), float64(gy), true
+}
+
+func macAccessibilityTrusted() bool {
+	return C.isMacAccessibilityTrusted() != 0
+}
+
+func macWarpAndShowCursor(x, y float64) {
+	C.warpAndShowMacCursor(C.double(x), C.double(y))
+}
+
+func macPostMouseMove(x, y, dx, dy float64, heldBtn int, flags uint64) {
+	C.postMacMouseMove(C.double(x), C.double(y), C.double(dx), C.double(dy), C.int(heldBtn), C.uint64_t(flags))
+}
+
+func macPostMouseButton(x, y float64, btn, down, clicks int, flags uint64) {
+	C.postMacMouseButton(C.double(x), C.double(y), C.int(btn), C.int(down), C.int(clicks), C.uint64_t(flags))
+}
+
+func macPostScroll(dx, dy int, flags uint64) {
+	C.postMacScroll(C.int(dx), C.int(dy), C.uint64_t(flags))
+}
+
+func macPostKey(keycode, down int, flags uint64) {
+	C.postMacKey(C.int(keycode), C.int(down), C.uint64_t(flags))
+}
+
+func macPostFlagsChanged(keycode int, flags uint64) {
+	C.postMacFlagsChanged(C.int(keycode), C.uint64_t(flags))
+}
+
+func macClampOvershoot(v int) int16 {
+	if v > macMaxOvershootPx {
+		return macMaxOvershootPx
+	}
+	if v < -macMaxOvershootPx {
+		return -macMaxOvershootPx
+	}
+	return int16(v)
+}
 
 var activeMacCap atomic.Pointer[macCapturer]
 
 type macCapturer struct {
-	mu           sync.Mutex
-	onEvent      func(CaptureEvent)
-	evCh         chan CaptureEvent
-	escapeCh     chan struct{}
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	boundsPtr    atomic.Pointer[Rect]
-	remoteActive atomic.Bool
-	cooldownEnd  atomic.Int64
-	stopped      atomic.Bool
+	mu              sync.Mutex
+	onEvent         func(CaptureEvent)
+	evCh            chan CaptureEvent
+	escapeCh        chan struct{}
+	stopCh          chan struct{}
+	stopOnce        sync.Once
+	boundsPtr       atomic.Pointer[Rect]
+	boundsUpdatedMs atomic.Int64
+	remoteActive    atomic.Bool
+	edgeMask        EdgeMaskState
+	cooldownEnd     atomic.Int64
+	stopped         atomic.Bool
 
+	remX         float64 // protected by mu
+	remY         float64 // protected by mu
 	lCtrlDown    bool
 	rCtrlDown    bool
 	lAltDown     bool
@@ -321,22 +440,24 @@ func NewCapturer() Capturer {
 		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
 	}
-	b := macScreenRect()
+	b := macUnionRect()
 	m.boundsPtr.Store(&b)
+	m.boundsUpdatedMs.Store(time.Now().UnixMilli())
 	return m
 }
 
-func macScreenRect() Rect {
-	var x, y, w, h C.int
-	C.getMacUnionBounds(&x, &y, &w, &h)
-	return Rect{X: int(x), Y: int(y), W: int(w), H: int(h)}
-}
-
 func (m *macCapturer) ScreenBounds() Rect {
+	now := time.Now().UnixMilli()
+	if now-m.boundsUpdatedMs.Load() >= 2000 {
+		b := macUnionRect()
+		m.boundsPtr.Store(&b)
+		m.boundsUpdatedMs.Store(now)
+		return b
+	}
 	if p := m.boundsPtr.Load(); p != nil {
 		return *p
 	}
-	return macScreenRect()
+	return macUnionRect()
 }
 
 // CoordScale returns 1.0 because CoreGraphics coordinates are already DPI-independent logical points.
@@ -344,11 +465,16 @@ func (m *macCapturer) CoordScale() float64 {
 	return 1.0
 }
 
+func (m *macCapturer) SetEdgeMask(mask uint8) {
+	m.edgeMask.Set(mask)
+}
+
 func (m *macCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) error {
 	m.mu.Lock()
 	m.onEvent = onEvent
-	b := macScreenRect()
+	b := macUnionRect()
 	m.boundsPtr.Store(&b)
+	m.boundsUpdatedMs.Store(time.Now().UnixMilli())
 	m.mu.Unlock()
 	activeMacCap.Store(m)
 
@@ -428,21 +554,58 @@ func (m *macCapturer) emit(ev CaptureEvent) {
 	}
 }
 
-func (m *macCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float64) error {
-	b := macScreenRect()
-	m.boundsPtr.Store(&b)
-	m.remoteActive.Store(active)
-	if active {
-		m.mu.Lock()
+func (m *macCapturer) releaseLocalModifiers() {
+	m.mu.Lock()
+	var held []uint16
+	if m.lCtrlDown {
+		held = append(held, KeyLeftCtrl)
 		m.lCtrlDown = false
+	}
+	if m.rCtrlDown {
+		held = append(held, KeyRightCtrl)
 		m.rCtrlDown = false
+	}
+	if m.lAltDown {
+		held = append(held, KeyLeftAlt)
 		m.lAltDown = false
+	}
+	if m.rAltDown {
+		held = append(held, KeyRightAlt)
 		m.rAltDown = false
+	}
+	if m.lShiftDown {
+		held = append(held, KeyLeftShift)
 		m.lShiftDown = false
+	}
+	if m.rShiftDown {
+		held = append(held, KeyRightShift)
 		m.rShiftDown = false
+	}
+	if m.lMetaDown {
+		held = append(held, KeyLeftMeta)
 		m.lMetaDown = false
+	}
+	if m.rMetaDown {
+		held = append(held, KeyRightMeta)
 		m.rMetaDown = false
-		m.mu.Unlock()
+	}
+	m.remX = 0
+	m.remY = 0
+	m.mu.Unlock()
+	for _, k := range held {
+		if mc, ok := CanonicalToMacKey(k); ok {
+			macPostFlagsChanged(int(mc), 0)
+		}
+	}
+}
+
+func (m *macCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float64) error {
+	b := macUnionRect()
+	m.boundsPtr.Store(&b)
+	m.boundsUpdatedMs.Store(time.Now().UnixMilli())
+	if active {
+		m.releaseLocalModifiers()
+		m.remoteActive.Store(true)
 		C.setMacRemoteCapture(1, 0, 0, 0)
 	} else {
 		m.cooldownEnd.Store(time.Now().UnixMilli() + macReturnCooldownMs)
@@ -450,14 +613,14 @@ func (m *macCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 			x, y := b.EdgeEntryPoint(warpEdge, normPos, macEdgeWarpInset)
 			C.setMacRemoteCapture(0, 1, C.double(x), C.double(y))
 		} else {
-			var gx, gy C.double
-			if C.getMacCursorPos(&gx, &gy) != 0 && (int(gx) <= b.X+2 || int(gx) >= b.X+b.W-3 || int(gy) <= b.Y+2 || int(gy) >= b.Y+b.H-3) {
-				cx, cy := b.Center()
+			if gx, gy, ok := macCursorPos(); ok && (int(gx) <= b.X+2 || int(gx) >= b.X+b.W-3 || int(gy) <= b.Y+2 || int(gy) >= b.Y+b.H-3) {
+				cx, cy := macPrimaryRect().Center()
 				C.setMacRemoteCapture(0, 1, C.double(cx), C.double(cy))
 			} else {
 				C.setMacRemoteCapture(0, 0, 0, 0)
 			}
 		}
+		m.remoteActive.Store(false)
 	}
 	return nil
 }
@@ -471,6 +634,10 @@ func (m *macCapturer) Stop() error {
 	C.setMacRemoteCapture(0, 0, 0, 0)
 	C.stopMacLoop()
 	activeMacCap.CompareAndSwap(m, nil)
+	select {
+	case <-m.done:
+	case <-time.After(1 * time.Second):
+	}
 	return nil
 }
 
@@ -483,36 +650,67 @@ func goMacMouseEvent(kind C.int, x, y, dx, dy C.double, button, down C.int) {
 	if !m.remoteActive.Load() {
 		if kind == 0 && time.Now().UnixMilli() >= m.cooldownEnd.Load() {
 			b := m.ScreenBounds()
+			mask := m.edgeMask.Active()
 			ix, iy := int(x), int(y)
 			var hit Edge
-			if ix <= b.X && dx < 0 {
+			var overDX, overDY int16
+			if HasLeaveEdge(mask, EdgeLeft) && ix <= b.X && dx < 0 {
 				hit = EdgeLeft
-			} else if ix >= b.X+b.W-1 && dx > 0 {
+				overDX = macClampOvershoot(int(math.Round(float64(dx))))
+			} else if HasLeaveEdge(mask, EdgeRight) && ix >= b.X+b.W-1 && dx > 0 {
 				hit = EdgeRight
-			} else if iy <= b.Y && dy < 0 {
+				overDX = macClampOvershoot(int(math.Round(float64(dx))))
+			} else if HasLeaveEdge(mask, EdgeUp) && iy <= b.Y && dy < 0 {
 				hit = EdgeUp
-			} else if iy >= b.Y+b.H-1 && dy > 0 {
+				overDY = macClampOvershoot(int(math.Round(float64(dy))))
+			} else if HasLeaveEdge(mask, EdgeDown) && iy >= b.Y+b.H-1 && dy > 0 {
 				hit = EdgeDown
+				overDY = macClampOvershoot(int(math.Round(float64(dy))))
 			}
 			if hit != EdgeNone {
-				m.cooldownEnd.Store(time.Now().UnixMilli() + 250)
-				m.emit(CaptureEvent{Kind: CaptureEdgeHit, Edge: hit, NormPos: b.EdgeNormPos(hit, ix, iy)})
+				m.cooldownEnd.Store(time.Now().UnixMilli() + macEdgeHitCooldownMs)
+				m.emit(CaptureEvent{
+					Kind:        CaptureEdgeHit,
+					Edge:        hit,
+					NormPos:     b.EdgeNormPos(hit, ix, iy),
+					OvershootDX: overDX,
+					OvershootDY: overDY,
+				})
 			}
 		}
 		return
 	}
 	switch kind {
 	case 0:
-		cdx := ClampInt16(int(dx))
-		cdy := ClampInt16(int(dy))
+		m.mu.Lock()
+		m.remX += float64(dx)
+		m.remY += float64(dy)
+		ex := int(math.Trunc(m.remX))
+		ey := int(math.Trunc(m.remY))
+		m.remX -= float64(ex)
+		m.remY -= float64(ey)
+		m.mu.Unlock()
+		cdx := ClampInt16(ex)
+		cdy := ClampInt16(ey)
 		if cdx != 0 || cdy != 0 {
 			m.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseMoveRel, DX: cdx, DY: cdy}})
 		}
 	case 1:
 		m.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseButton, Button: uint8(button), Down: down != 0}})
 	case 2:
-		// Scale wheel notches to canonical 120 units/notch and match Win/Linux horizontal sign.
-		m.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseWheel, DX: ClampInt16(int(-dx * 120)), DY: ClampInt16(int(dy * 120))}})
+		// Discrete line-based scroll wheel: 120 units per notch.
+		sdx := ClampInt16(int(math.Round(float64(-dx) * 120)))
+		sdy := ClampInt16(int(math.Round(float64(dy) * 120)))
+		if sdx != 0 || sdy != 0 {
+			m.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseWheel, DX: sdx, DY: sdy}})
+		}
+	case 3:
+		// Continuous trackpad pixel scroll: scale softly and suppress zero-delta gesture events.
+		sdx := ClampInt16(int(math.Round(float64(-dx) * 4)))
+		sdy := ClampInt16(int(math.Round(float64(dy) * 4)))
+		if sdx != 0 || sdy != 0 {
+			m.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseWheel, DX: sdx, DY: sdy}})
+		}
 	}
 }
 
@@ -535,60 +733,60 @@ func goMacFlagsChanged(keycode C.int, flags C.uint64_t) {
 		if hasDev {
 			m.lShiftDown = f&macDevLShiftMask != 0
 		} else {
-			m.lShiftDown = f&uint64(C.kCGEventFlagMaskShift) != 0
+			m.lShiftDown = f&macFlagShift != 0
 		}
 		isDown = m.lShiftDown
 	case KeyRightShift:
 		if hasDev {
 			m.rShiftDown = f&macDevRShiftMask != 0
 		} else {
-			m.rShiftDown = f&uint64(C.kCGEventFlagMaskShift) != 0
+			m.rShiftDown = f&macFlagShift != 0
 		}
 		isDown = m.rShiftDown
 	case KeyLeftCtrl:
 		if hasDev {
 			m.lCtrlDown = f&macDevLCtrlMask != 0
 		} else {
-			m.lCtrlDown = f&uint64(C.kCGEventFlagMaskControl) != 0
+			m.lCtrlDown = f&macFlagControl != 0
 		}
 		isDown = m.lCtrlDown
 	case KeyRightCtrl:
 		if hasDev {
 			m.rCtrlDown = f&macDevRCtrlMask != 0
 		} else {
-			m.rCtrlDown = f&uint64(C.kCGEventFlagMaskControl) != 0
+			m.rCtrlDown = f&macFlagControl != 0
 		}
 		isDown = m.rCtrlDown
 	case KeyLeftAlt:
 		if hasDev {
 			m.lAltDown = f&macDevLAltMask != 0
 		} else {
-			m.lAltDown = f&uint64(C.kCGEventFlagMaskAlternate) != 0
+			m.lAltDown = f&macFlagAlternate != 0
 		}
 		isDown = m.lAltDown
 	case KeyRightAlt:
 		if hasDev {
 			m.rAltDown = f&macDevRAltMask != 0
 		} else {
-			m.rAltDown = f&uint64(C.kCGEventFlagMaskAlternate) != 0
+			m.rAltDown = f&macFlagAlternate != 0
 		}
 		isDown = m.rAltDown
 	case KeyLeftMeta:
 		if hasDev {
 			m.lMetaDown = f&macDevLCmdMask != 0
 		} else {
-			m.lMetaDown = f&uint64(C.kCGEventFlagMaskCommand) != 0
+			m.lMetaDown = f&macFlagCommand != 0
 		}
 		isDown = m.lMetaDown
 	case KeyRightMeta:
 		if hasDev {
 			m.rMetaDown = f&macDevRCmdMask != 0
 		} else {
-			m.rMetaDown = f&uint64(C.kCGEventFlagMaskCommand) != 0
+			m.rMetaDown = f&macFlagCommand != 0
 		}
 		isDown = m.rMetaDown
 	case KeyCapsLock:
-		m.capsLockDown = f&uint64(C.kCGEventFlagMaskAlphaShift) != 0
+		m.capsLockDown = f&macFlagAlphaShift != 0
 		isDown = m.capsLockDown
 	default:
 		m.mu.Unlock()
@@ -602,375 +800,46 @@ func goMacFlagsChanged(keycode C.int, flags C.uint64_t) {
 }
 
 //export goMacKeyEvent
-func goMacKeyEvent(keycode, down C.int, flags C.uint64_t) {
+func goMacKeyEvent(keycode, down C.int, flags C.uint64_t) C.int {
 	m := activeMacCap.Load()
 	if m == nil {
-		return
+		return 0
 	}
 	canon := MacKeyToCanonical(uint16(keycode))
 	isDown := down != 0
 	f := uint64(flags)
 
 	m.mu.Lock()
-	ctrl := m.lCtrlDown || m.rCtrlDown || (f&uint64(C.kCGEventFlagMaskControl) != 0)
-	alt := m.lAltDown || m.rAltDown || (f&uint64(C.kCGEventFlagMaskAlternate) != 0)
-	shift := m.lShiftDown || m.rShiftDown || (f&uint64(C.kCGEventFlagMaskShift) != 0)
+	ctrl := m.lCtrlDown || m.rCtrlDown || (f&macFlagControl != 0)
+	alt := m.lAltDown || m.rAltDown || (f&macFlagAlternate != 0)
+	shift := m.lShiftDown || m.rShiftDown || (f&macFlagShift != 0)
 	m.mu.Unlock()
 
 	remote := m.remoteActive.Load()
 
 	if isDown && remote && (canon == KeyScrollLock || (canon == KeyEsc && ctrl && alt && shift)) {
 		m.emit(CaptureEvent{Kind: CaptureEscape})
-		return
+		return 1
 	}
 	if isDown && !remote && ctrl && alt && !shift {
 		switch canon {
 		case KeyLeft:
 			m.emit(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeLeft})
-			return
+			return 1
 		case KeyRight:
 			m.emit(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeRight})
-			return
+			return 1
 		case KeyUp:
 			m.emit(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeUp})
-			return
+			return 1
 		case KeyDown:
 			m.emit(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeDown})
-			return
+			return 1
 		}
 	}
 	if remote && canon != KeyReserved {
 		m.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputKey, Code: canon, Down: isDown}})
-	}
-}
-
-type macInjector struct {
-	mu              sync.Mutex
-	cfgW            int
-	cfgH            int
-	onLeave         func(edge Edge, normPos float64)
-	bounds          Rect
-	boundsUpdatedMs int64
-	lastInjectMs    int64
-	vx              float64
-	vy              float64
-	leaveMask       uint8
-	swapCmdCtrl     bool
-	mouseScale      float64
-	scrollScale     float64
-	invertScroll    bool
-	wheelXRem       float64
-	wheelYRem       float64
-	cooldownEndMs   int64
-	pressedKeys     map[uint16]struct{}
-	pressedButtons  map[uint8]struct{}
-	modFlags        uint64
-	lastClickTime   time.Time
-	lastClickBtn    uint8
-	clickCount      int
-}
-
-func NewInjector(cfgW, cfgH int) Injector {
-	in := &macInjector{
-		cfgW:           cfgW,
-		cfgH:           cfgH,
-		mouseScale:     1.0,
-		scrollScale:    1.0,
-		pressedKeys:    make(map[uint16]struct{}),
-		pressedButtons: make(map[uint8]struct{}),
-	}
-	in.bounds = in.effectiveBounds()
-	cx, cy := in.bounds.Center()
-	in.vx, in.vy = float64(cx), float64(cy)
-	return in
-}
-
-func (m *macInjector) effectiveBounds() Rect {
-	b := macScreenRect()
-	if m.cfgW > 0 && m.cfgH > 0 {
-		b.W, b.H = m.cfgW, m.cfgH
-	}
-	return b
-}
-
-func (m *macInjector) Start(_ context.Context, onLeave func(edge Edge, normPos float64)) error {
-	m.mu.Lock()
-	m.onLeave = onLeave
-	m.bounds = m.effectiveBounds()
-	m.mu.Unlock()
-	return nil
-}
-
-func (m *macInjector) ScreenBounds() Rect {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.bounds
-}
-
-// CoordScale returns 1.0 because CoreGraphics coordinates are already logical points.
-func (m *macInjector) CoordScale() float64 {
-	return 1.0
-}
-
-func (m *macInjector) Enter(p EnterParams) error {
-	b := m.effectiveBounds()
-	x, y := b.EdgeEntryPoint(p.EntryEdge, p.NormPos, macEdgeWarpInset)
-	now := time.Now().UnixMilli()
-	m.mu.Lock()
-	m.bounds = b
-	m.boundsUpdatedMs = now
-	m.lastInjectMs = now
-	m.vx, m.vy = float64(x), float64(y)
-	m.leaveMask = EdgesToMask(p.LeaveEdges)
-	m.swapCmdCtrl = p.SwapCmdCtrl
-	m.mouseScale = NormalizeScale(p.MouseScale)
-	m.scrollScale = NormalizeScale(p.ScrollScale)
-	m.invertScroll = p.InvertScroll
-	m.wheelXRem = 0
-	m.wheelYRem = 0
-	m.cooldownEndMs = now + macReturnCooldownMs
-	m.mu.Unlock()
-	C.warpAndShowMacCursor(C.double(x), C.double(y))
-	return nil
-}
-
-func (m *macInjector) UpdateConfig(cfg InjectorConfig) error {
-	m.mu.Lock()
-	m.leaveMask = EdgesToMask(cfg.LeaveEdges)
-	m.swapCmdCtrl = cfg.SwapCmdCtrl
-	m.mouseScale = NormalizeScale(cfg.MouseScale)
-	m.scrollScale = NormalizeScale(cfg.ScrollScale)
-	m.invertScroll = cfg.InvertScroll
-	m.mu.Unlock()
-	return nil
-}
-
-func (m *macInjector) Inject(ev InputEvent) error {
-	switch ev.Type {
-	case InputMouseMoveRel:
-		now := time.Now().UnixMilli()
-		m.mu.Lock()
-		if now-m.boundsUpdatedMs >= 2000 {
-			m.bounds = m.effectiveBounds()
-			m.boundsUpdatedMs = now
-		}
-		b := m.bounds
-		if now-m.lastInjectMs >= macIdleResyncMs {
-			var gx, gy C.double
-			if C.getMacCursorPos(&gx, &gy) != 0 {
-				m.vx = ClampFloat(float64(gx), float64(b.X), float64(b.X+maxInt(b.W-1, 0)))
-				m.vy = ClampFloat(float64(gy), float64(b.Y), float64(b.Y+maxInt(b.H-1, 0)))
-			}
-		}
-		m.lastInjectMs = now
-		scale := m.mouseScale
-		if scale <= 0 {
-			scale = 1.0
-		}
-		sdx := float64(ev.DX) * scale
-		sdy := float64(ev.DY) * scale
-		nx := m.vx + sdx
-		ny := m.vy + sdy
-		if m.leaveMask != 0 && now >= m.cooldownEndMs {
-			hit := CheckLeaveEdge(m.leaveMask, b, nx, ny)
-			if hit != EdgeNone && m.onLeave != nil {
-				pos := b.EdgeNormPos(hit, int(math.Round(m.vx)), int(math.Round(m.vy)))
-				cb := m.onLeave
-				// Keep leaveMask and retry after cooldown so a missed leave can never trap focus.
-				m.cooldownEndMs = now + macLeaveRetryCooldownMs
-				m.mu.Unlock()
-				cb(hit, pos)
-				return nil
-			}
-		}
-		m.vx = ClampFloat(nx, float64(b.X), float64(b.X+maxInt(b.W-1, 0)))
-		m.vy = ClampFloat(ny, float64(b.Y), float64(b.Y+maxInt(b.H-1, 0)))
-		px, py := math.Round(m.vx), math.Round(m.vy)
-		heldBtn := m.anyHeldButtonLocked()
-		flags := m.modFlags
-		m.mu.Unlock()
-		C.postMacMouseMove(C.double(px), C.double(py), C.double(sdx), C.double(sdy), C.int(heldBtn), C.uint64_t(flags))
-
-	case InputMouseMoveAbs:
-		m.mu.Lock()
-		b := m.bounds
-		x := b.X + int(float64(ev.NX)/65535.0*float64(maxInt(b.W-1, 0)))
-		y := b.Y + int(float64(ev.NY)/65535.0*float64(maxInt(b.H-1, 0)))
-		m.vx, m.vy = float64(x), float64(y)
-		m.lastInjectMs = time.Now().UnixMilli()
-		flags := m.modFlags
-		m.mu.Unlock()
-		C.postMacMouseMove(C.double(x), C.double(y), 0, 0, 0, C.uint64_t(flags))
-
-	case InputMouseButton:
-		m.mu.Lock()
-		if ev.Down {
-			m.pressedButtons[ev.Button] = struct{}{}
-			if m.lastClickBtn == ev.Button && time.Since(m.lastClickTime) < 500*time.Millisecond {
-				m.clickCount++
-				if m.clickCount > 3 {
-					m.clickCount = 1
-				}
-			} else {
-				m.clickCount = 1
-				m.lastClickBtn = ev.Button
-			}
-			m.lastClickTime = time.Now()
-		} else {
-			delete(m.pressedButtons, ev.Button)
-		}
-		x, y := m.vx, m.vy
-		clicks := m.clickCount
-		flags := m.modFlags
-		m.mu.Unlock()
-		down := 0
-		if ev.Down {
-			down = 1
-		}
-		C.postMacMouseButton(C.double(x), C.double(y), C.int(ev.Button), C.int(down), C.int(clicks), C.uint64_t(flags))
-
-	case InputMouseWheel:
-		m.mu.Lock()
-		scale := m.scrollScale
-		if scale <= 0 {
-			scale = 1.0
-		}
-		dir := 1.0
-		if m.invertScroll {
-			dir = -1.0
-		}
-		m.wheelXRem += float64(-int(ev.DX)) * scale * dir / 10.0
-		m.wheelYRem += float64(int(ev.DY)) * scale * dir / 10.0
-		ex := int(math.Trunc(m.wheelXRem))
-		ey := int(math.Trunc(m.wheelYRem))
-		m.wheelXRem -= float64(ex)
-		m.wheelYRem -= float64(ey)
-		flags := m.modFlags
-		m.mu.Unlock()
-		if ex != 0 || ey != 0 {
-			C.postMacScroll(C.int(ex), C.int(ey), C.uint64_t(flags))
-		}
-
-	case InputKey:
-		m.mu.Lock()
-		code := ApplySwapCmdCtrl(ev.Code, m.swapCmdCtrl)
-		if ev.Down {
-			m.pressedKeys[code] = struct{}{}
-		} else {
-			delete(m.pressedKeys, code)
-		}
-		isMod := isModifierKey(code)
-		m.recomputeModFlagsLocked()
-		flags := m.modFlags
-		m.mu.Unlock()
-		if mc, ok := CanonicalToMacKey(code); ok {
-			if isMod {
-				C.postMacFlagsChanged(C.int(mc), C.uint64_t(flags))
-			} else {
-				down := 0
-				if ev.Down {
-					down = 1
-				}
-				C.postMacKey(C.int(mc), C.int(down), C.uint64_t(flags))
-			}
-		}
-	}
-	return nil
-}
-
-func isModifierKey(code uint16) bool {
-	switch code {
-	case KeyLeftShift, KeyRightShift, KeyLeftCtrl, KeyRightCtrl, KeyLeftAlt, KeyRightAlt, KeyLeftMeta, KeyRightMeta, KeyCapsLock:
-		return true
-	default:
-		return false
-	}
-}
-
-func (m *macInjector) anyHeldButtonLocked() int {
-	for _, b := range []uint8{ButtonLeft, ButtonRight, ButtonMiddle, ButtonX1, ButtonX2} {
-		if _, ok := m.pressedButtons[b]; ok {
-			return int(b)
-		}
+		return 1
 	}
 	return 0
-}
-
-func (m *macInjector) recomputeModFlagsLocked() {
-	var flags uint64
-	if _, ok := m.pressedKeys[KeyLeftShift]; ok {
-		flags |= uint64(C.kCGEventFlagMaskShift)
-	}
-	if _, ok := m.pressedKeys[KeyRightShift]; ok {
-		flags |= uint64(C.kCGEventFlagMaskShift)
-	}
-	if _, ok := m.pressedKeys[KeyLeftCtrl]; ok {
-		flags |= uint64(C.kCGEventFlagMaskControl)
-	}
-	if _, ok := m.pressedKeys[KeyRightCtrl]; ok {
-		flags |= uint64(C.kCGEventFlagMaskControl)
-	}
-	if _, ok := m.pressedKeys[KeyLeftAlt]; ok {
-		flags |= uint64(C.kCGEventFlagMaskAlternate)
-	}
-	if _, ok := m.pressedKeys[KeyRightAlt]; ok {
-		flags |= uint64(C.kCGEventFlagMaskAlternate)
-	}
-	if _, ok := m.pressedKeys[KeyLeftMeta]; ok {
-		flags |= uint64(C.kCGEventFlagMaskCommand)
-	}
-	if _, ok := m.pressedKeys[KeyRightMeta]; ok {
-		flags |= uint64(C.kCGEventFlagMaskCommand)
-	}
-	m.modFlags = flags
-}
-
-func (m *macInjector) ReleaseAll() error {
-	m.mu.Lock()
-	x, y := m.vx, m.vy
-	keys := make([]uint16, 0, len(m.pressedKeys))
-	for k := range m.pressedKeys {
-		keys = append(keys, k)
-		delete(m.pressedKeys, k)
-	}
-	btns := make([]uint8, 0, len(m.pressedButtons))
-	for b := range m.pressedButtons {
-		btns = append(btns, b)
-		delete(m.pressedButtons, b)
-	}
-	m.modFlags = 0
-	// Preserve leaveMask across ReleaseAll so async leave/release races can never trap focus.
-	m.mu.Unlock()
-	for _, b := range btns {
-		C.postMacMouseButton(C.double(x), C.double(y), C.int(b), 0, 1, 0)
-	}
-	for _, k := range keys {
-		if mc, ok := CanonicalToMacKey(k); ok {
-			if isModifierKey(k) {
-				C.postMacFlagsChanged(C.int(mc), 0)
-			} else {
-				C.postMacKey(C.int(mc), 0, 0)
-			}
-		}
-	}
-	return nil
-}
-
-func (m *macInjector) Reset(context.Context) error {
-	m.mu.Lock()
-	m.leaveMask = 0
-	m.mu.Unlock()
-	_ = m.ReleaseAll()
-	m.mu.Lock()
-	m.bounds = m.effectiveBounds()
-	m.boundsUpdatedMs = time.Now().UnixMilli()
-	m.mu.Unlock()
-	return nil
-}
-
-func (m *macInjector) Stop() error {
-	m.mu.Lock()
-	m.leaveMask = 0
-	m.mu.Unlock()
-	return m.ReleaseAll()
 }

@@ -265,3 +265,36 @@ func TestClipCachePruneAndOfferStore(t *testing.T) {
 		t.Fatalf("expected offer to expire")
 	}
 }
+
+func TestResolveUserHomeRelativePathAndModes(t *testing.T) {
+	if got := filepath.ToSlash(ResolveUserHome(`C:\Users\alice\AppData\Roaming\dflink`)); got != "C:/Users/alice" {
+		t.Fatalf("windows home mismatch: %q", got)
+	}
+	if got := filepath.ToSlash(ResolveUserHome("/Users/bob/Library/Application Support/dflink")); got != "/Users/bob" {
+		t.Fatalf("darwin home mismatch: %q", got)
+	}
+	if got := filepath.ToSlash(ResolveUserHome("/home/carol/.config/dflink")); got != "/home/carol" {
+		t.Fatalf("linux home mismatch: %q", got)
+	}
+
+	rel, err := ResolveSlavePath("/home/carol/.config/dflink", "docs/note.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := filepath.ToSlash(rel); got != "/home/carol/docs/note.txt" {
+		t.Fatalf("expected relative path under user home, got %q", got)
+	}
+
+	if m := fileModeForWrite(0o600); m != 0o600 {
+		t.Fatalf("expected 0600 preserved, got %o", m)
+	}
+	if m := fileModeForWrite(0o700); m != 0o700 {
+		t.Fatalf("expected 0700 preserved, got %o", m)
+	}
+	if m := fileModeForWrite(0o444); m != 0o644 {
+		t.Fatalf("expected 0444 upgraded with owner write to 0644, got %o", m)
+	}
+	if m := fileModeForWrite(0); m != 0o644 {
+		t.Fatalf("expected 0 defaulted to 0644, got %o", m)
+	}
+}

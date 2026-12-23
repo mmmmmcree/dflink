@@ -3,8 +3,10 @@
 package kvm
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -243,8 +245,21 @@ func detectLinuxScreenRect(cfgW, cfgH int) Rect {
 	if cfgW > 0 && cfgH > 0 {
 		return Rect{X: 0, Y: 0, W: cfgW, H: cfgH}
 	}
+	if os.Getenv("DISPLAY") != "" {
+		if xr, err := exec.LookPath("xrandr"); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			out, oerr := exec.CommandContext(ctx, xr, "--current").Output()
+			cancel()
+			if oerr == nil {
+				if r, ok := parseXrandrCurrent(string(out)); ok {
+					return r
+				}
+			}
+		}
+	}
 	entries, err := os.ReadDir("/sys/class/drm")
 	if err == nil {
+		totalW, maxH := 0, 0
 		for _, e := range entries {
 			if !strings.Contains(e.Name(), "-") {
 				continue
@@ -259,11 +274,36 @@ func detectLinuxScreenRect(cfgW, cfgH int) Rect {
 			}
 			first := strings.TrimSpace(strings.Split(string(modesBytes), "\n")[0])
 			if w, h, ok := parseWxH(first); ok {
-				return Rect{X: 0, Y: 0, W: w, H: h}
+				totalW += w
+				if h > maxH {
+					maxH = h
+				}
 			}
+		}
+		if totalW > 0 && maxH > 0 {
+			return Rect{X: 0, Y: 0, W: totalW, H: maxH}
 		}
 	}
 	return Rect{X: 0, Y: 0, W: 1920, H: 1080}
+}
+
+func parseXrandrCurrent(out string) (Rect, bool) {
+	idx := strings.Index(out, "current ")
+	if idx < 0 {
+		return Rect{}, false
+	}
+	rest := out[idx+len("current "):]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	if comma := strings.IndexByte(rest, ','); comma >= 0 {
+		rest = rest[:comma]
+	}
+	w, h, ok := parseWxH(strings.TrimSpace(rest))
+	if !ok {
+		return Rect{}, false
+	}
+	return Rect{X: 0, Y: 0, W: w, H: h}, true
 }
 
 func detectLinuxCoordScale() float64 {

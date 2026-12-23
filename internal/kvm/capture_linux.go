@@ -15,12 +15,23 @@ import (
 	"unsafe"
 )
 
+const (
+	linuxMaxOvershootPx    = 120
+	linuxModReleaseWaitMax = 150 * time.Millisecond
+)
+
 type linuxCapturer struct {
 	mu           sync.Mutex
 	onEvent      func(CaptureEvent)
+	evCh         chan CaptureEvent
+	escapeCh     chan struct{}
+	grabMu       sync.Mutex
 	bounds       Rect
 	devs         []*os.File
+	mouseDevs    []*os.File
+	kbdDevs      []*os.File
 	remoteActive atomic.Bool
+	edgeMask     EdgeMaskState
 	cooldownEnd  atomic.Int64
 	vx           int
 	vy           int
@@ -30,6 +41,8 @@ type linuxCapturer struct {
 	rAltDown     bool
 	lShiftDown   bool
 	rShiftDown   bool
+	arrowDown    bool
+	modReleaseCh chan struct{}
 	stopped      atomic.Bool
 	stopCh       chan struct{}
 	stopOnce     sync.Once
@@ -40,7 +53,15 @@ type linuxCapturer struct {
 func NewCapturer() Capturer {
 	b := detectLinuxScreenRect(0, 0)
 	cx, cy := b.Center()
-	return &linuxCapturer{bounds: b, vx: cx, vy: cy, stopCh: make(chan struct{})}
+	return &linuxCapturer{
+		evCh:         make(chan CaptureEvent, 2048),
+		escapeCh:     make(chan struct{}, 1),
+		modReleaseCh: make(chan struct{}, 1),
+		bounds:       b,
+		vx:           cx,
+		vy:           cy,
+		stopCh:       make(chan struct{}),
+	}
 }
 
 func (c *linuxCapturer) ScreenBounds() Rect {
@@ -53,6 +74,10 @@ func (c *linuxCapturer) CoordScale() float64 {
 	return detectLinuxCoordScale()
 }
 
+func (c *linuxCapturer) SetEdgeMask(mask uint8) {
+	c.edgeMask.Set(mask)
+}
+
 func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) error {
 	cctx, cancel := context.WithCancel(ctx)
 	c.mu.Lock()
@@ -62,14 +87,21 @@ func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) e
 	c.mu.Unlock()
 
 	paths, _ := filepath.Glob("/dev/input/event*")
-	var opened []*os.File
+	var opened, mice, kbds []*os.File
 	for _, p := range paths {
 		f, err := os.Open(p)
 		if err != nil {
 			continue
 		}
-		if shouldCaptureEvdev(f) {
+		isMouse, isKbd := classifyEvdev(f)
+		if isMouse || isKbd {
 			opened = append(opened, f)
+			if isMouse {
+				mice = append(mice, f)
+			}
+			if isKbd {
+				kbds = append(kbds, f)
+			}
 		} else {
 			_ = f.Close()
 		}
@@ -78,9 +110,43 @@ func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) e
 		cancel()
 		return fmt.Errorf("no readable keyboard/mouse devices in /dev/input/event* (add user to 'input' group)")
 	}
-	c.mu.Lock()
+	c.grabMu.Lock()
 	c.devs = opened
-	c.mu.Unlock()
+	c.mouseDevs = mice
+	c.kbdDevs = kbds
+	c.grabMu.Unlock()
+
+	go func() {
+		for {
+			select {
+			case <-c.stopCh:
+				return
+			case <-c.escapeCh:
+				c.mu.Lock()
+				cb := c.onEvent
+				c.mu.Unlock()
+				if cb != nil {
+					cb(CaptureEvent{Kind: CaptureEscape})
+				}
+			}
+		}
+	}()
+
+	go func() {
+		for {
+			select {
+			case <-c.stopCh:
+				return
+			case ev := <-c.evCh:
+				c.mu.Lock()
+				cb := c.onEvent
+				c.mu.Unlock()
+				if cb != nil {
+					cb(ev)
+				}
+			}
+		}
+	}()
 
 	for _, f := range opened {
 		go c.readLoop(cctx, f)
@@ -95,6 +161,23 @@ func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) e
 	return nil
 }
 
+func (c *linuxCapturer) emit(ev CaptureEvent) {
+	if c.stopped.Load() {
+		return
+	}
+	if ev.Kind == CaptureEscape {
+		select {
+		case c.escapeCh <- struct{}{}:
+		default:
+		}
+		return
+	}
+	select {
+	case c.evCh <- ev:
+	default:
+	}
+}
+
 func testBit(bits []byte, bit int) bool {
 	idx := bit / 8
 	if idx < 0 || idx >= len(bits) {
@@ -103,26 +186,26 @@ func testBit(bits []byte, bit int) bool {
 	return bits[idx]&(1<<uint(bit%8)) != 0
 }
 
-// shouldCaptureEvdev selects only real keyboards (having KEY_A/KEY_SPACE/KEY_ENTER)
+// classifyEvdev selects real keyboards (having KEY_A/KEY_SPACE/KEY_ENTER)
 // and relative mice (having REL_X and REL_Y), skipping virtual dflink devices,
 // power/lid switches, audio jacks, and EV_ABS-only laptop touchpads.
-func shouldCaptureEvdev(f *os.File) bool {
+func classifyEvdev(f *os.File) (isMouse, isKbd bool) {
 	var nameBuf [256]byte
 	if err := ioctlPtr(f.Fd(), evIocGName(uintptr(len(nameBuf))), unsafe.Pointer(&nameBuf[0])); err == nil {
 		name := strings.TrimSpace(string(bytes.TrimRight(nameBuf[:], "\x00")))
 		if strings.HasPrefix(name, uinputNamePrefix) {
-			return false
+			return false, false
 		}
 	}
 	var evBits [4]byte
 	if err := ioctlPtr(f.Fd(), evIocGBit(0, uintptr(len(evBits))), unsafe.Pointer(&evBits[0])); err != nil {
-		return false
+		return false, false
 	}
 	if testBit(evBits[:], evRel) {
 		var relBits [4]byte
 		if err := ioctlPtr(f.Fd(), evIocGBit(evRel, uintptr(len(relBits))), unsafe.Pointer(&relBits[0])); err == nil {
 			if testBit(relBits[:], relX) && testBit(relBits[:], relY) {
-				return true
+				isMouse = true
 			}
 		}
 	}
@@ -130,36 +213,71 @@ func shouldCaptureEvdev(f *os.File) bool {
 		var keyBits [32]byte
 		if err := ioctlPtr(f.Fd(), evIocGBit(evKey, uintptr(len(keyBits))), unsafe.Pointer(&keyBits[0])); err == nil {
 			if testBit(keyBits[:], int(KeyA)) && testBit(keyBits[:], int(KeySpace)) && testBit(keyBits[:], int(KeyEnter)) {
-				return true
+				isKbd = true
 			}
 		}
 	}
-	return false
+	return isMouse, isKbd
+}
+
+func (c *linuxCapturer) hasHeldLocalKeys() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lCtrlDown || c.rCtrlDown || c.lAltDown || c.rAltDown || c.lShiftDown || c.rShiftDown || c.arrowDown
 }
 
 func (c *linuxCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float64) error {
-	c.remoteActive.Store(active)
 	c.mu.Lock()
-	devs := append([]*os.File(nil), c.devs...)
 	if !active {
-		c.cooldownEnd.Store(time.Now().UnixMilli() + 300)
+		c.cooldownEnd.Store(time.Now().UnixMilli() + 60)
 		if warpEdge != EdgeNone {
-			c.vx, c.vy = c.bounds.EdgeEntryPoint(warpEdge, normPos, 16)
+			c.vx, c.vy = c.bounds.EdgeEntryPoint(warpEdge, normPos, 6)
 		}
-	} else {
-		c.lCtrlDown, c.rCtrlDown = false, false
-		c.lAltDown, c.rAltDown = false, false
-		c.lShiftDown, c.rShiftDown = false, false
 	}
 	c.mu.Unlock()
 
-	grab := uintptr(0)
-	if active {
-		grab = 1
+	if !active {
+		c.remoteActive.Store(false)
+		c.grabMu.Lock()
+		for _, f := range c.devs {
+			_ = ioctlVal(f.Fd(), evIocGrab, 0)
+		}
+		c.grabMu.Unlock()
+		return nil
 	}
-	for _, f := range devs {
-		_ = ioctlVal(f.Fd(), evIocGrab, grab)
+
+	// Grab mice immediately; if local modifiers/arrows are currently held (e.g.
+	// Ctrl+Alt+Arrow hotkey switch), briefly wait for natural release before grabbing
+	// keyboards so the local desktop does not see stuck modifiers.
+	c.grabMu.Lock()
+	for _, f := range c.mouseDevs {
+		_ = ioctlVal(f.Fd(), evIocGrab, 1)
 	}
+	c.grabMu.Unlock()
+
+	if c.hasHeldLocalKeys() {
+		timer := time.NewTimer(linuxModReleaseWaitMax)
+		select {
+		case <-c.modReleaseCh:
+		case <-timer.C:
+		case <-c.stopCh:
+		}
+		timer.Stop()
+	}
+
+	c.mu.Lock()
+	c.lCtrlDown, c.rCtrlDown = false, false
+	c.lAltDown, c.rAltDown = false, false
+	c.lShiftDown, c.rShiftDown = false, false
+	c.arrowDown = false
+	c.mu.Unlock()
+
+	c.remoteActive.Store(true)
+	c.grabMu.Lock()
+	for _, f := range c.kbdDevs {
+		_ = ioctlVal(f.Fd(), evIocGrab, 1)
+	}
+	c.grabMu.Unlock()
 	return nil
 }
 
@@ -168,24 +286,41 @@ func (c *linuxCapturer) Stop() error {
 		return nil
 	}
 	c.stopOnce.Do(func() { close(c.stopCh) })
-	_ = c.SetRemoteCapture(false, EdgeNone, 0.5)
+	c.remoteActive.Store(false)
 	c.mu.Lock()
 	if c.cancel != nil {
 		c.cancel()
 	}
-	devs := c.devs
-	c.devs = nil
 	c.mu.Unlock()
-	for _, f := range devs {
+	c.grabMu.Lock()
+	for _, f := range c.devs {
+		_ = ioctlVal(f.Fd(), evIocGrab, 0)
 		_ = f.Close()
 	}
+	c.devs = nil
+	c.mouseDevs = nil
+	c.kbdDevs = nil
+	c.grabMu.Unlock()
 	return nil
+}
+
+func linuxClampOvershoot(v int) int16 {
+	if v > linuxMaxOvershootPx {
+		return linuxMaxOvershootPx
+	}
+	if v < -linuxMaxOvershootPx {
+		return -linuxMaxOvershootPx
+	}
+	return int16(v)
 }
 
 func (c *linuxCapturer) readLoop(ctx context.Context, f *os.File) {
 	var ev linuxInputEvent
 	evSize := int(unsafe.Sizeof(ev))
 	buf := make([]byte, evSize)
+	var pendingDX, pendingDY int
+	var pendingWDX, pendingWDY int
+
 	for {
 		if ctx.Err() != nil {
 			return
@@ -195,122 +330,144 @@ func (c *linuxCapturer) readLoop(ctx context.Context, f *os.File) {
 			return
 		}
 		ev = *(*linuxInputEvent)(unsafe.Pointer(&buf[0]))
-		c.handleEvent(ev)
+		switch ev.Type {
+		case evRel:
+			switch ev.Code {
+			case relX:
+				pendingDX += int(ev.Value)
+			case relY:
+				pendingDY += int(ev.Value)
+			case relWheel:
+				pendingWDY += int(ev.Value) * 120
+			case relHWheel:
+				pendingWDX += int(ev.Value) * 120
+			}
+		case evSyn:
+			if ev.Code == synReport {
+				c.flushRelBatch(pendingDX, pendingDY, pendingWDX, pendingWDY)
+				pendingDX, pendingDY, pendingWDX, pendingWDY = 0, 0, 0, 0
+			}
+		case evKey:
+			c.handleKeyEvent(ev)
+		}
 	}
 }
 
-func (c *linuxCapturer) handleEvent(ev linuxInputEvent) {
-	c.mu.Lock()
-	cb := c.onEvent
-	c.mu.Unlock()
-	if cb == nil {
+func (c *linuxCapturer) flushRelBatch(dx, dy, wdx, wdy int) {
+	if dx == 0 && dy == 0 && wdx == 0 && wdy == 0 {
+		return
+	}
+	if c.remoteActive.Load() {
+		if dx != 0 || dy != 0 {
+			c.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseMoveRel, DX: ClampInt16(dx), DY: ClampInt16(dy)}})
+		}
+		if wdx != 0 || wdy != 0 {
+			c.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseWheel, DX: ClampInt16(wdx), DY: ClampInt16(wdy)}})
+		}
+		return
+	}
+	if (dx != 0 || dy != 0) && time.Now().UnixMilli() >= c.cooldownEnd.Load() {
+		c.mu.Lock()
+		nx := c.vx + dx
+		ny := c.vy + dy
+		b := c.bounds
+		mask := c.edgeMask.Active()
+		var hit Edge
+		var overDX, overDY int16
+		if HasLeaveEdge(mask, EdgeLeft) && nx < b.X {
+			hit = EdgeLeft
+			overDX = linuxClampOvershoot(nx - b.X)
+		} else if HasLeaveEdge(mask, EdgeRight) && nx >= b.X+b.W {
+			hit = EdgeRight
+			overDX = linuxClampOvershoot(nx - (b.X + b.W - 1))
+		} else if HasLeaveEdge(mask, EdgeUp) && ny < b.Y {
+			hit = EdgeUp
+			overDY = linuxClampOvershoot(ny - b.Y)
+		} else if HasLeaveEdge(mask, EdgeDown) && ny >= b.Y+b.H {
+			hit = EdgeDown
+			overDY = linuxClampOvershoot(ny - (b.Y + b.H - 1))
+		}
+		c.vx, c.vy = b.ClampPoint(nx, ny)
+		pos := b.EdgeNormPos(hit, c.vx, c.vy)
+		c.mu.Unlock()
+		if hit != EdgeNone {
+			c.cooldownEnd.Store(time.Now().UnixMilli() + 80)
+			c.emit(CaptureEvent{
+				Kind:        CaptureEdgeHit,
+				Edge:        hit,
+				NormPos:     pos,
+				OvershootDX: overDX,
+				OvershootDY: overDY,
+			})
+		}
+	}
+}
+
+func (c *linuxCapturer) handleKeyEvent(ev linuxInputEvent) {
+	remote := c.remoteActive.Load()
+	if ev.Value == 2 && !remote {
+		return
+	}
+	down := ev.Value != 0
+	if btn := linuxCodeToButton(ev.Code); btn != 0 {
+		if remote && ev.Value != 2 {
+			c.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseButton, Button: btn, Down: down}})
+		}
 		return
 	}
 
-	switch ev.Type {
-	case evRel:
-		var dx, dy int16
-		var wdx, wdy int16
-		switch ev.Code {
-		case relX:
-			dx = ClampInt16(int(ev.Value))
-		case relY:
-			dy = ClampInt16(int(ev.Value))
-		case relWheel:
-			wdy = ClampInt16(int(ev.Value) * 120)
-		case relHWheel:
-			wdx = ClampInt16(int(ev.Value) * 120)
-		}
-		if c.remoteActive.Load() {
-			if dx != 0 || dy != 0 {
-				cb(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseMoveRel, DX: dx, DY: dy}})
-			}
-			if wdx != 0 || wdy != 0 {
-				cb(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseWheel, DX: wdx, DY: wdy}})
-			}
-			return
-		}
-		if (dx != 0 || dy != 0) && time.Now().UnixMilli() >= c.cooldownEnd.Load() {
-			c.mu.Lock()
-			nx := c.vx + int(dx)
-			ny := c.vy + int(dy)
-			b := c.bounds
-			var hit Edge
-			if nx < b.X {
-				hit = EdgeLeft
-			} else if nx >= b.X+b.W {
-				hit = EdgeRight
-			} else if ny < b.Y {
-				hit = EdgeUp
-			} else if ny >= b.Y+b.H {
-				hit = EdgeDown
-			}
-			c.vx, c.vy = b.ClampPoint(nx, ny)
-			pos := b.EdgeNormPos(hit, c.vx, c.vy)
-			c.mu.Unlock()
-			if hit != EdgeNone {
-				c.cooldownEnd.Store(time.Now().UnixMilli() + 250)
-				cb(CaptureEvent{Kind: CaptureEdgeHit, Edge: hit, NormPos: pos})
-			}
-		}
+	canon := ev.Code
+	c.mu.Lock()
+	switch canon {
+	case KeyLeftCtrl:
+		c.lCtrlDown = down
+	case KeyRightCtrl:
+		c.rCtrlDown = down
+	case KeyLeftAlt:
+		c.lAltDown = down
+	case KeyRightAlt:
+		c.rAltDown = down
+	case KeyLeftShift:
+		c.lShiftDown = down
+	case KeyRightShift:
+		c.rShiftDown = down
+	case KeyLeft, KeyRight, KeyUp, KeyDown:
+		c.arrowDown = down
+	}
+	ctrl := c.lCtrlDown || c.rCtrlDown
+	alt := c.lAltDown || c.rAltDown
+	shift := c.lShiftDown || c.rShiftDown
+	allReleased := !ctrl && !alt && !shift && !c.arrowDown
+	c.mu.Unlock()
 
-	case evKey:
-		if ev.Value == 2 {
-			return
+	if allReleased {
+		select {
+		case c.modReleaseCh <- struct{}{}:
+		default:
 		}
-		down := ev.Value == 1
-		if btn := linuxCodeToButton(ev.Code); btn != 0 {
-			if c.remoteActive.Load() {
-				cb(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseButton, Button: btn, Down: down}})
-			}
-			return
-		}
+	}
 
-		canon := ev.Code
-		c.mu.Lock()
+	if ev.Value == 1 && remote && (canon == KeyScrollLock || (canon == KeyEsc && ctrl && alt && shift)) {
+		c.emit(CaptureEvent{Kind: CaptureEscape})
+		return
+	}
+	if ev.Value == 1 && !remote && ctrl && alt && !shift {
 		switch canon {
-		case KeyLeftCtrl:
-			c.lCtrlDown = down
-		case KeyRightCtrl:
-			c.rCtrlDown = down
-		case KeyLeftAlt:
-			c.lAltDown = down
-		case KeyRightAlt:
-			c.rAltDown = down
-		case KeyLeftShift:
-			c.lShiftDown = down
-		case KeyRightShift:
-			c.rShiftDown = down
-		}
-		ctrl := c.lCtrlDown || c.rCtrlDown
-		alt := c.lAltDown || c.rAltDown
-		shift := c.lShiftDown || c.rShiftDown
-		c.mu.Unlock()
-
-		remote := c.remoteActive.Load()
-
-		if down && remote && (canon == KeyScrollLock || (canon == KeyEsc && ctrl && alt && shift)) {
-			cb(CaptureEvent{Kind: CaptureEscape})
+		case KeyLeft:
+			c.emit(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeLeft})
+			return
+		case KeyRight:
+			c.emit(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeRight})
+			return
+		case KeyUp:
+			c.emit(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeUp})
+			return
+		case KeyDown:
+			c.emit(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeDown})
 			return
 		}
-		if down && !remote && ctrl && alt && !shift {
-			switch canon {
-			case KeyLeft:
-				cb(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeLeft})
-				return
-			case KeyRight:
-				cb(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeRight})
-				return
-			case KeyUp:
-				cb(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeUp})
-				return
-			case KeyDown:
-				cb(CaptureEvent{Kind: CaptureSwitchDir, Edge: EdgeDown})
-				return
-			}
-		}
-		if remote {
-			cb(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputKey, Code: canon, Down: down}})
-		}
+	}
+	if remote {
+		c.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputKey, Code: canon, Down: down}})
 	}
 }

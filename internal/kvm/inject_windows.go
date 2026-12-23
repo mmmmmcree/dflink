@@ -10,37 +10,38 @@ import (
 )
 
 const (
-	winLeaveRetryCooldownMs = 250
+	winLeaveRetryCooldownMs = 120
 	winIdleResyncMs         = 1000
 	winStuckWallMinPush     = 180.0
 	winStuckWallMinMs       = 450
 )
 
 type winInjector struct {
-	mu              sync.Mutex
-	cfgW            int
-	cfgH            int
-	onLeave         func(edge Edge, normPos float64)
-	bounds          Rect
-	boundsUpdatedMs int64
-	leaveMask       uint8
-	swapCmdCtrl     bool
-	mouseScale      float64
-	scrollScale     float64
-	invertScroll    bool
-	wheelXRem       float64
-	wheelYRem       float64
-	vx              float64
-	vy              float64
-	posInitialized  bool
-	lastInjectMs    int64
-	cooldownEndMs   int64
-	lastCursorValid bool
-	lastCX          int
-	lastCY          int
-	stuckEdge       Edge
-	stuckPush       float64
-	stuckStartMs    int64
+	mu                sync.Mutex
+	cfgW              int
+	cfgH              int
+	onLeave           func(edge Edge, normPos float64)
+	bounds            Rect
+	boundsUpdatedMs   int64
+	leaveMask         uint8
+	swapCmdCtrl       bool
+	keyMap            map[uint16]uint16
+	mouseScale        float64
+	scrollScale       float64
+	invertScroll      bool
+	wheelXRem         float64
+	wheelYRem         float64
+	vx                float64
+	vy                float64
+	posInitialized    bool
+	lastInjectMs      int64
+	cooldownEndMs     int64
+	lastCursorValid   bool
+	lastCX            int
+	lastCY            int
+	stuckEdge         Edge
+	stuckPush         float64
+	stuckStartMs      int64
 	lastInputErr      string
 	selfElevated      bool
 	selfSystem        bool
@@ -203,7 +204,6 @@ func movedOutward(edge Edge, prevX, prevY, curX, curY int) bool {
 
 func (in *winInjector) Start(_ context.Context, onLeave func(edge Edge, normPos float64)) error {
 	initDPIAwareness()
-	in.ensureDesktopSynced(in.nowMs(), true)
 	in.mu.Lock()
 	in.onLeave = onLeave
 	in.bounds = in.effectiveBounds()
@@ -228,6 +228,7 @@ func (in *winInjector) Enter(p EnterParams) error {
 	in.boundsUpdatedMs = now
 	in.leaveMask = EdgesToMask(p.LeaveEdges)
 	in.swapCmdCtrl = p.SwapCmdCtrl
+	in.keyMap = cloneKeyMapCodes(p.KeyMap)
 	in.mouseScale = NormalizeScale(p.MouseScale)
 	in.scrollScale = NormalizeScale(p.ScrollScale)
 	in.invertScroll = p.InvertScroll
@@ -275,6 +276,7 @@ func (in *winInjector) UpdateConfig(cfg InjectorConfig) error {
 	in.mu.Lock()
 	in.leaveMask = EdgesToMask(cfg.LeaveEdges)
 	in.swapCmdCtrl = cfg.SwapCmdCtrl
+	in.keyMap = cloneKeyMapCodes(cfg.KeyMap)
 	in.mouseScale = NormalizeScale(cfg.MouseScale)
 	in.scrollScale = NormalizeScale(cfg.ScrollScale)
 	in.invertScroll = cfg.InvertScroll
@@ -577,7 +579,7 @@ func (in *winInjector) Inject(ev InputEvent) error {
 
 	case InputKey:
 		in.mu.Lock()
-		code := ApplySwapCmdCtrl(ev.Code, in.swapCmdCtrl)
+		code := ApplyKeyMap(ev.Code, in.swapCmdCtrl, in.keyMap)
 		if ev.Down {
 			in.pressedKeys[code] = struct{}{}
 		} else {
@@ -657,7 +659,6 @@ func sendWinKeyWith(sendFn func([]winInput) uint32, canon uint16, down bool) uin
 }
 
 func (in *winInjector) ReleaseAll() error {
-	in.ensureDesktopSynced(in.nowMs(), true)
 	in.mu.Lock()
 	keys := make([]uint16, 0, len(in.pressedKeys))
 	for k := range in.pressedKeys {
@@ -677,6 +678,10 @@ func (in *winInjector) ReleaseAll() error {
 	sendFn := in.sendInputs
 	in.mu.Unlock()
 
+	if len(btns) == 0 && len(keys) == 0 {
+		return nil
+	}
+	in.ensureDesktopSynced(in.nowMs(), true)
 	for _, b := range btns {
 		mi := buttonToWinMouseInput(b, false)
 		if mi.DwFlags != 0 {
@@ -684,7 +689,7 @@ func (in *winInjector) ReleaseAll() error {
 		}
 	}
 	for _, k := range keys {
-		sendWinKey(k, false)
+		sendWinKeyWith(sendFn, k, false)
 	}
 	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -29,6 +30,7 @@ type winClipTask struct {
 
 var (
 	winClipWorkerOnce sync.Once
+	winClipWorkerDone atomic.Bool
 	winClipQueueMu    sync.Mutex
 	winClipQueue      []winClipTask
 	winClipHWND       uintptr
@@ -107,6 +109,17 @@ func ensureWinClipWorker() {
 			if hwnd != 0 {
 				_, _, _ = procDestroyWindow.Call(hwnd)
 			}
+			winClipWorkerDone.Store(true)
+			winClipQueueMu.Lock()
+			rem := winClipQueue
+			winClipQueue = nil
+			winClipHWND = 0
+			winClipTID = 0
+			winClipQueueMu.Unlock()
+			for _, t := range rem {
+				t.fn(0)
+				close(t.done)
+			}
 		}()
 		<-ready
 	})
@@ -114,8 +127,17 @@ func ensureWinClipWorker() {
 
 func runOnWinClipThread(fn func(hwnd uintptr)) {
 	ensureWinClipWorker()
+	if winClipWorkerDone.Load() {
+		fn(0)
+		return
+	}
 	done := make(chan struct{})
 	winClipQueueMu.Lock()
+	if winClipWorkerDone.Load() {
+		winClipQueueMu.Unlock()
+		fn(0)
+		return
+	}
 	winClipQueue = append(winClipQueue, winClipTask{fn: fn, done: done})
 	hwnd := winClipHWND
 	tid := winClipTID
@@ -133,6 +155,7 @@ type winClipboard struct {
 	configDir  string
 	isSystem   bool
 	directOnly bool
+	closed     atomic.Bool
 
 	snapMu    sync.Mutex
 	snapSeq   uint32
@@ -181,6 +204,7 @@ func (w *winClipboard) storeSnapshot(seq uint32, files []string, text string) {
 
 // Close terminates any persistent user-session clipboard helper spawned by this instance.
 func (w *winClipboard) Close() error {
+	w.closed.Store(true)
 	w.helperMu.Lock()
 	h := w.helper
 	w.helper = nil
@@ -553,20 +577,17 @@ func buildShellIDListForPaths(paths []string) []byte {
 	return buildShellIDListBytes(pidls)
 }
 
-func readSnapshotDirect() (files []string, text string, err error) {
-	runOnWinClipThread(func(hwnd uintptr) {
-		files, err = readFilesDirect(hwnd)
-		if err == nil && len(files) == 0 {
-			text, err = readTextDirect(hwnd)
-		}
-	})
-	return files, text, err
-}
-
 func (w *winClipboard) setCachedText(text string) {
 	w.cacheMu.Lock()
 	w.cachedText = text
 	w.cachedAt = time.Now()
+	w.cacheMu.Unlock()
+}
+
+func (w *winClipboard) invalidateCachedText() {
+	w.cacheMu.Lock()
+	w.cachedText = ""
+	w.cachedAt = time.Time{}
 	w.cacheMu.Unlock()
 }
 
@@ -586,14 +607,17 @@ func (w *winClipboard) readDirectSnapshot() (files []string, text string, err er
 	if cf, ct, ok := w.cachedSnapshot(); ok {
 		return cf, ct, nil
 	}
+	var seqBefore, seqAfter uint32
 	runOnWinClipThread(func(hwnd uintptr) {
+		seqBefore = winClipboardSeq()
 		files, err = readFilesDirect(hwnd)
 		if err == nil && len(files) == 0 {
 			text, err = readTextDirect(hwnd)
 		}
+		seqAfter = winClipboardSeq()
 	})
-	if err == nil {
-		w.storeSnapshot(winClipboardSeq(), files, text)
+	if err == nil && seqAfter != 0 && seqBefore == seqAfter {
+		w.storeSnapshot(seqAfter, files, text)
 	}
 	return files, text, err
 }
@@ -619,6 +643,7 @@ func (w *winClipboard) ReadText() (string, error) {
 }
 
 func (w *winClipboard) WriteText(text string) error {
+	w.invalidateCachedText()
 	if w.isSystem && !w.directOnly {
 		resp, err := w.callUserSessionHelper(winClipHelperPayload{Op: "write-text", Text: text})
 		if err == nil {
@@ -632,11 +657,15 @@ func (w *winClipboard) WriteText(text string) error {
 		}
 	}
 	var err error
+	var seqAfter uint32
 	runOnWinClipThread(func(hwnd uintptr) {
 		err = writeTextDirect(hwnd, text)
+		if err == nil {
+			seqAfter = winClipboardSeq()
+		}
 	})
-	if err == nil {
-		w.storeSnapshot(winClipboardSeq(), nil, text)
+	if err == nil && seqAfter != 0 {
+		w.storeSnapshot(seqAfter, nil, text)
 	}
 	return err
 }
@@ -651,7 +680,7 @@ func (w *winClipboard) ReadFiles() ([]string, error) {
 			if len(resp.Files) == 0 {
 				w.setCachedText(resp.Text)
 			} else {
-				w.setCachedText("")
+				w.invalidateCachedText()
 			}
 			return resp.Files, nil
 		}
@@ -664,6 +693,7 @@ func (w *winClipboard) ReadFiles() ([]string, error) {
 }
 
 func (w *winClipboard) WriteFiles(paths []string) error {
+	w.invalidateCachedText()
 	if w.isSystem && !w.directOnly {
 		resp, err := w.callUserSessionHelper(winClipHelperPayload{Op: "write-files", Files: paths})
 		if err == nil {
@@ -677,11 +707,15 @@ func (w *winClipboard) WriteFiles(paths []string) error {
 		}
 	}
 	var err error
+	var seqAfter uint32
 	runOnWinClipThread(func(hwnd uintptr) {
 		err = writeFilesDirect(hwnd, paths)
+		if err == nil {
+			seqAfter = winClipboardSeq()
+		}
 	})
-	if err == nil {
-		w.storeSnapshot(winClipboardSeq(), paths, "")
+	if err == nil && seqAfter != 0 {
+		w.storeSnapshot(seqAfter, paths, "")
 	}
 	return err
 }

@@ -41,15 +41,18 @@ func Install(opts Options) error {
 	if err := os.MkdirAll(filepath.Dir(pp), 0o755); err != nil {
 		return err
 	}
-	logDir := filepath.Join(opts.ConfigDir, "logs")
-	_ = os.MkdirAll(logDir, 0o700)
-	logFile := filepath.Join(logDir, role+".log")
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = "/"
+	}
 
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
+  <string>%s</string>
+  <key>WorkingDirectory</key>
   <string>%s</string>
   <key>ProgramArguments</key>
   <array>
@@ -73,27 +76,28 @@ func Install(opts Options) error {
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
   <key>StandardOutPath</key>
-  <string>%s</string>
+  <string>/dev/null</string>
   <key>StandardErrorPath</key>
-  <string>%s</string>
+  <string>/dev/null</string>
 </dict>
 </plist>
-`, label(role), xmlEscape(opts.BinaryPath), role, xmlEscape(opts.ConfigDir), xmlEscape(logFile), xmlEscape(logFile))
+`, label(role), xmlEscape(home), xmlEscape(opts.BinaryPath), role, xmlEscape(opts.ConfigDir))
 
 	if err := os.WriteFile(pp, []byte(plist), 0o644); err != nil {
 		return err
 	}
+	sendIPCShutdown(role, opts.ConfigDir)
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	_ = exec.Command("launchctl", "bootout", domain, pp).Run()
 
 	var lastOut []byte
 	var lastErr error
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 8; i++ {
 		lastOut, lastErr = exec.Command("launchctl", "bootstrap", domain, pp).CombinedOutput()
 		if lastErr == nil {
 			return nil
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
 	}
 	return fmt.Errorf("launchctl bootstrap failed: %w\n%s", lastErr, strings.TrimSpace(string(lastOut)))
 }

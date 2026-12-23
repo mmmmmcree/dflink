@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !cgo
 
 package kvm
 
@@ -17,13 +17,19 @@ const darwinClipboardTimeout = 1500 * time.Millisecond
 
 type darwinClipboard struct{}
 
-// NewClipboard uses macOS pbpaste/pbcopy.
+// NewClipboard uses macOS pbpaste/pbcopy with explicit UTF-8 locale and stdin JXA file lists.
 func NewClipboard() Clipboard { return &darwinClipboard{} }
+
+func darwinUTF8Env() []string {
+	return append(os.Environ(), "LC_CTYPE=UTF-8")
+}
 
 func (d *darwinClipboard) ReadText() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "pbpaste").Output()
+	cmd := exec.CommandContext(ctx, "pbpaste")
+	cmd.Env = darwinUTF8Env()
+	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
@@ -34,6 +40,7 @@ func (d *darwinClipboard) WriteText(text string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "pbcopy")
+	cmd.Env = darwinUTF8Env()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -72,7 +79,8 @@ JSON.stringify(out);
 const jxaWriteFilesScript = `
 ObjC.import('AppKit');
 ObjC.import('Foundation');
-var raw = $.NSProcessInfo.processInfo.environment.objectForKey('DFLINK_CLIP_PATHS');
+var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+var raw = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
 var paths = raw ? JSON.parse(ObjC.unwrap(raw)) : [];
 var arr = $.NSMutableArray.array;
 for (var i = 0; i < paths.length; i++) {
@@ -91,7 +99,9 @@ if (arr.count > 0) {
 func (d *darwinClipboard) ReadFiles() ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", jxaReadFilesScript).Output()
+	cmd := exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", jxaReadFilesScript)
+	cmd.Env = darwinUTF8Env()
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +137,7 @@ func (d *darwinClipboard) WriteFiles(paths []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), darwinClipboardTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", jxaWriteFilesScript)
-	cmd.Env = append(os.Environ(), "DFLINK_CLIP_PATHS="+string(raw))
+	cmd.Env = darwinUTF8Env()
+	cmd.Stdin = bytes.NewReader(raw)
 	return cmd.Run()
 }

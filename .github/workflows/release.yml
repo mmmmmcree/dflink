@@ -2,17 +2,60 @@ name: Release
 
 on:
   push:
+    branches:
+      - 'main'
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - 'main'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional existing tag name to publish/update (e.g. v0.1.13)'
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  verify:
+    name: Verify (gofmt, vet, race tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      - name: Check gofmt
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run race tests
+        run: go test -race -count=1 -timeout 120s ./...
+
+  build-core:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -23,9 +66,6 @@ jobs:
           - name: linux
             os: ubuntu-latest
             targets: "linux/amd64 linux/arm64"
-          - name: macos
-            os: macos-latest
-            targets: "darwin/arm64 darwin/amd64"
 
     steps:
       - name: Checkout repository
@@ -34,19 +74,22 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: 'stable'
+          go-version: '1.24.x'
+          cache: false
 
       - name: Run go vet
         run: go vet ./...
 
       - name: Run tests
-        run: go test -v -timeout 60s ./...
+        run: go test -count=1 -timeout 120s ./...
 
       - name: Build release binaries
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+          if [ -n "${{ inputs.tag || '' }}" ]; then
+            VER="${{ inputs.tag }}"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             VER="${GITHUB_REF_NAME}"
           else
             VER="dev-${GITHUB_SHA::7}"
@@ -55,51 +98,154 @@ jobs:
             go run ./scripts/build.go -target "$t" -out dist -version "$VER"
           done
 
-      - name: Verify macOS binary architectures
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          file dist/*
-          ls -lh dist/
-
       - name: Upload build artifacts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: dflink-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
-  release:
-    name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+  build-macos:
+    name: Build (macos)
+    runs-on: macos-15
+    timeout-minutes: 20
 
     steps:
-      - name: Download all artifacts
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run core tests on macOS
+        run: go test -count=1 -timeout 180s ./cmd/... ./internal/config ./internal/crypto ./internal/filexfer ./internal/ipc ./internal/kvm ./internal/proto ./internal/selfinstall ./internal/selfupdate ./internal/service ./internal/tunnel
+
+      - name: Build macOS release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.tag || '' }}" ]; then
+            VER="${{ inputs.tag }}"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="dev-${GITHUB_SHA::7}"
+          fi
+          go run ./scripts/build.go -target darwin/arm64 -out dist -version "$VER"
+          go run ./scripts/build.go -target darwin/amd64 -out dist -version "$VER"
+
+      - name: Assert macOS binary architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          lipo -archs dist/dflink-darwin-arm64 | grep -qx arm64
+          lipo -archs dist/dflink-darwin-amd64 | grep -qx x86_64
+          file dist/*
+          ls -lh dist/
+
+      - name: Upload macOS build artifacts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dflink-macos
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build-core, build-macos]
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) && needs.verify.result == 'success' && needs.build-core.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
+          name: dflink-windows
           path: release-assets
-          merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dflink-linux
+          path: release-assets
+
+      - name: Download macOS artifacts (if built)
+        if: needs.build-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: dflink-macos
+          path: release-assets
+
+      - name: Merge SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
         shell: bash
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
-          ls -lh
 
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
+          # Preserve checksums for previously uploaded assets (e.g. when backfilling macOS).
+          EXISTING_SUMS="$(mktemp)"
+          trap 'rm -f "$EXISTING_SUMS"' EXIT
+          RELEASE_EXISTS=0
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber --repo "$REPO"
+            RELEASE_EXISTS=1
+            gh release download "$TAG" --pattern SHA256SUMS.txt --repo "$REPO" --output "$EXISTING_SUMS" 2>/dev/null || true
+          fi
+
+          declare -A SUMS=()
+          if [ -s "$EXISTING_SUMS" ]; then
+            while read -r hash name; do
+              if [ -n "${hash:-}" ] && [ -n "${name:-}" ]; then
+                SUMS["$name"]="$hash"
+              fi
+            done < "$EXISTING_SUMS"
+          fi
+          for f in *; do
+            if [ -f "$f" ] && [ "$f" != "SHA256SUMS.txt" ]; then
+              SUMS["$f"]="$(sha256sum "$f" | awk '{print $1}')"
+            fi
+          done
+          : > SHA256SUMS.txt
+          for name in $(printf '%s\n' "${!SUMS[@]}" | sort); do
+            printf '%s  %s\n' "${SUMS[$name]}" "$name" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt
+
+          upload_with_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              echo "Attempt $attempt failed; retrying in $((attempt * 5))s..."
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+
+          if [ "$RELEASE_EXISTS" -eq 1 ]; then
+            upload_with_retry gh release upload "$TAG" * --clobber --repo "$REPO"
           else
-            gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes --repo "$REPO"
+            upload_with_retry gh release create "$TAG" * --title "$TAG" --generate-notes --repo "$REPO"
+          fi
+
+          if [ "$MACOS_RESULT" != "success" ]; then
+            {
+              echo "### Partial release published for \`$TAG\`"
+              echo "Windows and Linux binaries were published, but \`build-macos\` ended with result \`$MACOS_RESULT\`."
+              echo "Re-run the failed \`build-macos\` job (or dispatch with \`tag: $TAG\`) to backfill macOS assets; existing checksums will be merged safely."
+            } >> "$GITHUB_STEP_SUMMARY"
           fi

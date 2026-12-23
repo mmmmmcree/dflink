@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"dflink/internal/config"
 	"dflink/internal/proto"
 )
 
@@ -192,34 +193,7 @@ func SendPlan(ctx context.Context, conn net.Conn, plan *Plan, onProgress Progres
 }
 
 func renameOverwrite(tmpPath, finalPath string) error {
-	var lastErr error
-	for i := 0; i < 3; i++ {
-		if err := os.Rename(tmpPath, finalPath); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	// Windows cannot overwrite an existing file via os.Rename; replace via backup-swap.
-	bakPath := finalPath + ".dflink.bak"
-	_ = os.Remove(bakPath)
-	hadOrig := false
-	if err := os.Rename(finalPath, bakPath); err == nil {
-		hadOrig = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return lastErr
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		if hadOrig {
-			_ = os.Rename(bakPath, finalPath)
-		}
-		return err
-	}
-	if hadOrig {
-		_ = os.Remove(bakPath)
-	}
-	return nil
+	return config.RenameOverwrite(tmpPath, finalPath)
 }
 
 func fileModeForWrite(mode uint32) os.FileMode {
@@ -227,11 +201,8 @@ func fileModeForWrite(mode uint32) os.FileMode {
 	if perm == 0 {
 		return 0o644
 	}
-	// Keep readable/writable by owner and preserve executable bit where set.
-	if perm&0o111 != 0 {
-		return 0o755
-	}
-	return 0o644
+	// Ensure owner read/write without widening restrictive group/other bits (e.g. preserve 0600/0700).
+	return perm | 0o600
 }
 
 // ReceivePlan receives a streamed batch into destRoot (or singleFileDest when non-empty for single-file cp),

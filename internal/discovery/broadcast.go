@@ -19,9 +19,9 @@ import (
 )
 
 const (
-	MaxTimestampSkew   = 60 * time.Second
-	maxUDPPacketSize   = 4096
-	maxSeenNonceCache  = 1024
+	MaxTimestampSkew  = 60 * time.Second
+	maxUDPPacketSize  = 4096
+	maxSeenNonceCache = 1024
 )
 
 // InterfaceInfo describes an active IPv4 network interface and its directed broadcast address.
@@ -623,13 +623,13 @@ func (r *Responder) handlePacket(data []byte, raddr *net.UDPAddr) {
 		if tok == "" {
 			return
 		}
-		if !r.checkAndRecordNonce("p:" + pkt.Nonce) {
-			return
-		}
 		key := crypto.DerivePairKey(tok, []byte(pkt.Nonce))
 		want := crypto.ComputeHMAC(key, pkt.DiscoverySignBytes())
 		got, err := hex.DecodeString(strings.TrimSpace(pkt.MAC))
 		if err != nil || !crypto.EqualMAC(want, got) {
+			return
+		}
+		if !r.checkAndRecordNonce("p:" + pkt.Nonce) {
 			return
 		}
 

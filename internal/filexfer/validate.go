@@ -90,8 +90,8 @@ func ParseEndpoint(arg string) (peer string, remotePath string, isRemote bool) {
 }
 
 // ResolveUserHome resolves the interactive user's home directory.
-// When running as Windows LocalSystem with configDir under ...\Users\<name>\AppData\...,
-// it extracts ...\Users\<name> instead of returning systemprofile.
+// Supports Windows LocalSystem (...\Users\<name>\AppData\...), macOS sudo
+// (/Users/<name>/Library/...), and Linux sudo (/home/<name>/.config/...).
 func ResolveUserHome(configDir string) string {
 	if configDir != "" {
 		norm := strings.ReplaceAll(filepath.Clean(configDir), "\\", "/")
@@ -99,8 +99,17 @@ func ResolveUserHome(configDir string) string {
 		if idx := strings.Index(lower, "/users/"); idx >= 0 {
 			rest := norm[idx+len("/users/"):]
 			parts := strings.Split(rest, "/")
-			if len(parts) >= 2 && parts[0] != "" && strings.EqualFold(parts[1], "appdata") {
+			if len(parts) >= 2 && parts[0] != "" &&
+				(strings.EqualFold(parts[1], "appdata") || strings.EqualFold(parts[1], "library")) {
 				userHomeSlash := norm[:idx+len("/users/")] + parts[0]
+				return filepath.FromSlash(userHomeSlash)
+			}
+		}
+		if idx := strings.Index(lower, "/home/"); idx >= 0 {
+			rest := norm[idx+len("/home/"):]
+			parts := strings.Split(rest, "/")
+			if len(parts) >= 2 && parts[0] != "" && strings.EqualFold(parts[1], ".config") {
+				userHomeSlash := norm[:idx+len("/home/")] + parts[0]
 				return filepath.FromSlash(userHomeSlash)
 			}
 		}
@@ -111,7 +120,7 @@ func ResolveUserHome(configDir string) string {
 	return "."
 }
 
-// ResolveSlavePath expands empty, ".", or "~" remote paths against ResolveUserHome(configDir).
+// ResolveSlavePath expands empty, ".", "~", and relative remote paths against ResolveUserHome(configDir).
 func ResolveSlavePath(configDir, remotePath string) (string, error) {
 	p := strings.TrimSpace(remotePath)
 	home := ResolveUserHome(configDir)
@@ -128,7 +137,11 @@ func ResolveSlavePath(configDir, remotePath string) (string, error) {
 	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		return filepath.Join(home, filepath.FromSlash(strings.ReplaceAll(p[2:], "\\", "/"))), nil
 	}
-	return filepath.Clean(p), nil
+	clean := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(p, "\\", "/")))
+	if !filepath.IsAbs(clean) && !(len(clean) >= 2 && isASCIIAlpha(clean[0]) && clean[1] == ':') {
+		return filepath.Join(home, clean), nil
+	}
+	return clean, nil
 }
 
 // HasTrailingSep reports whether raw ends with '/' or '\'.

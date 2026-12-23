@@ -1521,3 +1521,139 @@ func TestClipboardTextDedupAndNonBlockingInput(t *testing.T) {
 		t.Fatalf("expected unchanged text clipboard to write only once, got %d writes", got)
 	}
 }
+
+func TestMasterEdgeMaskAndOvershootCarryOver(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, inj, _ := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// No connected peer yet -> edge mask should be 0.
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.EdgeMask() == 0
+	}, "initial empty edge mask")
+
+	tok := s.StartPairingWindow(2 * time.Minute).Token
+	if _, err := m.Pair(ctx, tok, s.ControlAddr(), "left", "pc1", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Connected peer at left -> edge mask should contain only EdgeLeft.
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.EdgeMask() == kvm.EdgeBit(kvm.EdgeLeft)
+	}, "edge mask updated to EdgeLeft")
+
+	inj.ClearEvents()
+	mCap.Emit(kvm.CaptureEvent{
+		Kind:        kvm.CaptureEdgeHit,
+		Edge:        kvm.EdgeLeft,
+		NormPos:     0.5,
+		OvershootDX: -24,
+	})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return m.Status().ActiveFocus == "pc1"
+	}, "focus switched to pc1")
+	waitForCondition(t, 2*time.Second, func() bool {
+		evs := inj.Events()
+		return len(evs) == 1 && evs[0].Type == kvm.InputMouseMoveRel && evs[0].DX == -24 && evs[0].DY == 0
+	}, "overshoot delta carried over to slave")
+
+	// Disconnecting peer clears master edge mask back to 0.
+	if err := m.Disconnect("pc1"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.EdgeMask() == 0
+	}, "edge mask cleared after disconnect")
+}
+
+func TestPeerKeyMapConfigAndHotUpdate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, inj, _ := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	km, err := kvm.ParseKeyMapSpec("mac-pos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := s.StartPairingWindow(2 * time.Minute).Token
+	if _, err := m.PairWithOptions(ctx, PairOptions{
+		Token:    tok,
+		Addr:     s.ControlAddr(),
+		Position: "right",
+		Name:     "macbook",
+		KeyMap:   km,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.FocusPeer("macbook"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return m.Status().ActiveFocus == "macbook" && s.Status().RemoteControlled
+	}, "focused macbook")
+
+	// Under mac-pos, LeftAlt maps to LeftMeta and LeftMeta maps to LeftAlt.
+	inj.ClearEvents()
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyLeftAlt, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool { return len(inj.Events()) == 1 }, "key injected")
+	if got := inj.Events()[0].Code; got != kvm.KeyLeftMeta {
+		t.Fatalf("expected LeftAlt remapped to LeftMeta (%d), got %d", kvm.KeyLeftMeta, got)
+	}
+
+	// Hot-update to capslock=lctrl while focused.
+	customKM, err := kvm.ParseKeyMapSpec("capslock=lctrl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetLayout("macbook", LayoutUpdate{KeyMap: &customKM}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		cfg := inj.LastConfig()
+		return cfg.KeyMap[kvm.KeyCapsLock] == kvm.KeyLeftCtrl && cfg.KeyMap[kvm.KeyLeftAlt] == 0
+	}, "hot key_map updated on slave")
+	inj.ClearEvents()
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyCapsLock, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool { return len(inj.Events()) == 1 }, "capslock injected")
+	if got := inj.Events()[0].Code; got != kvm.KeyLeftCtrl {
+		t.Fatalf("expected CapsLock remapped to LeftCtrl (%d), got %d", kvm.KeyLeftCtrl, got)
+	}
+
+	// Clear key_map with empty map.
+	empty := map[string]string{}
+	if err := m.SetLayout("macbook", LayoutUpdate{KeyMap: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return len(inj.LastConfig().KeyMap) == 0
+	}, "key_map cleared on slave")
+	inj.ClearEvents()
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyCapsLock, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool { return len(inj.Events()) == 1 }, "unmapped capslock injected")
+	if got := inj.Events()[0].Code; got != kvm.KeyCapsLock {
+		t.Fatalf("expected unmapped CapsLock (%d), got %d", kvm.KeyCapsLock, got)
+	}
+}

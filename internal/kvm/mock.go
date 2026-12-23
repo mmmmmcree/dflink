@@ -13,6 +13,7 @@ type MockCapturer struct {
 	active     bool
 	bounds     Rect
 	coordScale float64
+	edgeMask   uint8
 	warps      []Edge
 }
 
@@ -23,7 +24,7 @@ func NewMockCapturer(w, h int) *MockCapturer {
 	if h <= 0 {
 		h = 1080
 	}
-	return &MockCapturer{bounds: Rect{W: w, H: h}, coordScale: 1.0}
+	return &MockCapturer{bounds: Rect{W: w, H: h}, coordScale: 1.0, edgeMask: AllEdgesMask}
 }
 
 func (m *MockCapturer) Start(_ context.Context, onEvent func(CaptureEvent)) error {
@@ -60,6 +61,18 @@ func (m *MockCapturer) SetCoordScale(s float64) {
 	m.mu.Unlock()
 }
 
+func (m *MockCapturer) SetEdgeMask(mask uint8) {
+	m.mu.Lock()
+	m.edgeMask = mask
+	m.mu.Unlock()
+}
+
+func (m *MockCapturer) EdgeMask() uint8 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.edgeMask
+}
+
 func (m *MockCapturer) Stop() error { return nil }
 
 func (m *MockCapturer) IsRemoteActive() bool {
@@ -87,6 +100,7 @@ type MockInjector struct {
 	lastEnter   EnterParams
 	lastConfig  InjectorConfig
 	swapCmdCtrl bool
+	keyMap      map[uint16]uint16
 	events      []InputEvent
 	releases    atomic.Int32
 	resets      atomic.Int32
@@ -115,9 +129,11 @@ func (m *MockInjector) Enter(p EnterParams) error {
 	p.LeaveEdges = append([]Edge(nil), p.LeaveEdges...)
 	m.lastEnter = p
 	m.swapCmdCtrl = p.SwapCmdCtrl
+	m.keyMap = cloneKeyMapCodes(p.KeyMap)
 	m.lastConfig = InjectorConfig{
 		LeaveEdges:   append([]Edge(nil), p.LeaveEdges...),
 		SwapCmdCtrl:  p.SwapCmdCtrl,
+		KeyMap:       cloneKeyMapCodes(p.KeyMap),
 		MouseScale:   p.MouseScale,
 		ScrollScale:  p.ScrollScale,
 		InvertScroll: p.InvertScroll,
@@ -129,8 +145,10 @@ func (m *MockInjector) Enter(p EnterParams) error {
 func (m *MockInjector) UpdateConfig(cfg InjectorConfig) error {
 	m.mu.Lock()
 	cfg.LeaveEdges = append([]Edge(nil), cfg.LeaveEdges...)
+	cfg.KeyMap = cloneKeyMapCodes(cfg.KeyMap)
 	m.lastConfig = cfg
 	m.swapCmdCtrl = cfg.SwapCmdCtrl
+	m.keyMap = cloneKeyMapCodes(cfg.KeyMap)
 	m.mu.Unlock()
 	return nil
 }
@@ -138,7 +156,7 @@ func (m *MockInjector) UpdateConfig(cfg InjectorConfig) error {
 func (m *MockInjector) Inject(ev InputEvent) error {
 	m.mu.Lock()
 	if ev.Type == InputKey {
-		ev.Code = ApplySwapCmdCtrl(ev.Code, m.swapCmdCtrl)
+		ev.Code = ApplyKeyMap(ev.Code, m.swapCmdCtrl, m.keyMap)
 	}
 	m.events = append(m.events, ev)
 	m.mu.Unlock()

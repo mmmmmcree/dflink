@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	defaultOfferTTL   = 2 * time.Minute
-	defaultMaxOffers  = 4
+	defaultOfferTTL  = 2 * time.Minute
+	defaultMaxOffers = 4
 )
 
 // Offer represents a short-lived clipboard file transfer authorized for one authenticated master.

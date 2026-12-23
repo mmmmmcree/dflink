@@ -3,6 +3,8 @@
 package kvm
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"reflect"
@@ -145,5 +147,37 @@ func TestWinClipAuthPayloadAndSeqProc(t *testing.T) {
 	}
 	if got != orig {
 		t.Fatalf("auth payload mismatch: got=%+v want=%+v", got, orig)
+	}
+}
+
+func TestWinClipboardCloseInvalidateAndBoundedReadJSONLine(t *testing.T) {
+	w := &winClipboard{isSystem: true}
+	w.setCachedText("stale-text")
+	w.invalidateCachedText()
+	if txt, ok := w.takeCachedText(); ok || txt != "" {
+		t.Fatalf("expected invalidated cache empty, got (%q, %v)", txt, ok)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if !w.closed.Load() {
+		t.Fatalf("expected closed=true after Close()")
+	}
+
+	// Oversized line without newline must fail cleanly with bounded memory.
+	huge := bytes.Repeat([]byte("a"), winClipMaxLineBytes+64)
+	br := bufio.NewReaderSize(bytes.NewReader(huge), 4096)
+	var out winClipHelperPayload
+	if err := readJSONLine(br, &out); err == nil {
+		t.Fatalf("expected error on oversized unterminated RPC line")
+	}
+
+	// Valid newline-terminated JSON line parses properly.
+	valid := []byte(`{"op":"read","text":"ok"}` + "\n")
+	if err := readJSONLine(bufio.NewReader(bytes.NewReader(valid)), &out); err != nil {
+		t.Fatalf("expected valid line to decode, got %v", err)
+	}
+	if out.Op != "read" || out.Text != "ok" {
+		t.Fatalf("unexpected decoded payload: %+v", out)
 	}
 }

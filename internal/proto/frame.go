@@ -18,19 +18,19 @@ const (
 type FrameType byte
 
 const (
-	FrameHello      FrameType = 0x01
-	FrameHelloAck   FrameType = 0x02
-	FramePing       FrameType = 0x03
-	FramePong       FrameType = 0x04
-	FrameCmdReset   FrameType = 0x08
-	FrameCmdResult  FrameType = 0x09
-	FrameStatus     FrameType = 0x0A
-	FramePairReq    FrameType = 0x10
-	FramePairAck    FrameType = 0x11
-	FrameInput      FrameType = 0x20
-	FrameEnter      FrameType = 0x21
-	FrameLeave      FrameType = 0x22
-	FrameReleaseAll FrameType = 0x23
+	FrameHello           FrameType = 0x01
+	FrameHelloAck        FrameType = 0x02
+	FramePing            FrameType = 0x03
+	FramePong            FrameType = 0x04
+	FrameCmdReset        FrameType = 0x08
+	FrameCmdResult       FrameType = 0x09
+	FrameStatus          FrameType = 0x0A
+	FramePairReq         FrameType = 0x10
+	FramePairAck         FrameType = 0x11
+	FrameInput           FrameType = 0x20
+	FrameEnter           FrameType = 0x21
+	FrameLeave           FrameType = 0x22
+	FrameReleaseAll      FrameType = 0x23
 	FrameClipboard       FrameType = 0x24
 	FrameScreenInfo      FrameType = 0x25
 	FrameInputConfig     FrameType = 0x26

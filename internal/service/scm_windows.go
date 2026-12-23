@@ -98,20 +98,20 @@ type winTokenPrivileges struct {
 }
 
 type scmHostState struct {
-	mu            sync.Mutex
-	role          string
-	configDir     string
-	serviceName   string
-	statusHandle  uintptr
-	currentState  uint32
-	stopCh        chan struct{}
-	stopOnce      sync.Once
-	sessionCh     chan struct{}
-	childHandle   uintptr
-	childPID      uint32
-	childSession  uint32
-	logFileMu     sync.Mutex
-	logPath       string
+	mu           sync.Mutex
+	role         string
+	configDir    string
+	serviceName  string
+	statusHandle uintptr
+	currentState uint32
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	sessionCh    chan struct{}
+	childHandle  uintptr
+	childPID     uint32
+	childSession uint32
+	logFileMu    sync.Mutex
+	logPath      string
 }
 
 var (

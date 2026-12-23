@@ -44,7 +44,8 @@ func Install(opts Options) error {
 	}
 	unit := fmt.Sprintf(`[Unit]
 Description=dflink %s standalone software KVM daemon
-After=network-online.target graphical-session.target
+After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
@@ -53,12 +54,13 @@ Restart=always
 RestartSec=2
 
 [Install]
-WantedBy=graphical-session.target default.target
+WantedBy=graphical-session.target
 `, role, escapeSystemdArg(opts.BinaryPath), role, escapeSystemdArg(opts.ConfigDir))
 
 	if err := os.WriteFile(up, []byte(unit), 0o644); err != nil {
 		return err
 	}
+	sendIPCShutdown(role, opts.ConfigDir)
 	if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl daemon-reload failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}

@@ -53,7 +53,8 @@ type Router struct {
 	stopOnce   sync.Once
 
 	clipMu             sync.Mutex
-	clipCancel         context.CancelFunc
+	clipPushCancel     context.CancelFunc
+	clipPullCancel     context.CancelFunc
 	lastLocalClipPaths []string
 	lastLocalClipSig   string
 	lastLocalClipText  string
@@ -61,10 +62,8 @@ type Router struct {
 	syncedPeerTexts    map[string]string
 	clipNote           string
 
-	clipWriteMu        sync.Mutex
-	pendingClipText    string
-	hasPendingClipText bool
-	clipWriteRunning   bool
+	clipWriter kvm.AsyncTextWriter
+	slaveIPC   ipc.CoLocatedCaller
 }
 
 func newRouter(d *Daemon, cap kvm.Capturer, clip kvm.Clipboard) *Router {
@@ -92,12 +91,27 @@ func (r *Router) setClipNote(note string) {
 	r.clipMu.Unlock()
 }
 
-func (r *Router) startClipTransferCtx() (context.Context, context.CancelFunc) {
+func (r *Router) startClipPushCtx() (context.Context, context.CancelFunc) {
 	base := r.daemon.lifecycleCtx()
 	ctx, cancel := context.WithCancel(base)
 	r.clipMu.Lock()
-	prev := r.clipCancel
-	r.clipCancel = cancel
+	prev := r.clipPushCancel
+	r.clipPushCancel = cancel
+	r.clipMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return ctx, func() {
+		cancel()
+	}
+}
+
+func (r *Router) startClipPullCtx() (context.Context, context.CancelFunc) {
+	base := r.daemon.lifecycleCtx()
+	ctx, cancel := context.WithCancel(base)
+	r.clipMu.Lock()
+	prev := r.clipPullCancel
+	r.clipPullCancel = cancel
 	r.clipMu.Unlock()
 	if prev != nil {
 		prev()
@@ -130,16 +144,22 @@ func (r *Router) start(ctx context.Context) {
 	r.captureReady = true
 	r.captureErr = ""
 	r.mu.Unlock()
+	r.syncMasterEdgeMask()
 }
 
 func (r *Router) stop() {
 	_ = r.returnToLocal(kvm.EdgeNone, 0.5)
 	r.clipMu.Lock()
-	cancel := r.clipCancel
-	r.clipCancel = nil
+	pushCancel := r.clipPushCancel
+	pullCancel := r.clipPullCancel
+	r.clipPushCancel = nil
+	r.clipPullCancel = nil
 	r.clipMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if pushCancel != nil {
+		pushCancel()
+	}
+	if pullCancel != nil {
+		pullCancel()
 	}
 	r.stopOnce.Do(func() { close(r.stopCh) })
 	if r.capturer != nil {
@@ -309,10 +329,12 @@ func (r *Router) onCaptureEvent(ev kvm.CaptureEvent) {
 			return
 		}
 		pos := ev.NormPos
+		overDX, overDY := ev.OvershootDX, ev.OvershootDY
 		if ev.Kind == kvm.CaptureSwitchDir {
 			pos = 0.5
+			overDX, overDY = 0, 0
 		}
-		_ = r.switchToPeer(peer.NodeID, ev.Edge, pos)
+		_ = r.switchToPeer(peer.NodeID, ev.Edge, pos, overDX, overDY)
 
 	case kvm.CaptureInput:
 		r.mu.Lock()
@@ -342,11 +364,26 @@ func (r *Router) buildEnterMsg(peer config.PeerRecord, pc *peerController, entry
 		ReturnEdge:   retEdge,
 		LeaveEdges:   leaveStrs,
 		SwapCmdCtrl:  peer.SwapCmdCtrl,
+		KeyMap:       kvm.CloneKeyMapNames(peer.KeyMap),
 		MouseScale:   pc.effectiveMouseScale(peer),
 		ScrollScale:  peer.ScrollScale,
 		InvertScroll: peer.InvertScroll,
 		Seq:          seq,
 	}
+}
+
+func (r *Router) syncMasterEdgeMask() {
+	es, ok := r.capturer.(kvm.EdgeMaskSetter)
+	if !ok || es == nil {
+		return
+	}
+	var edges []kvm.Edge
+	for _, dir := range []kvm.Edge{kvm.EdgeLeft, kvm.EdgeRight, kvm.EdgeUp, kvm.EdgeDown} {
+		if _, isLocal, found := r.daemon.findConnectedNeighbor(0, 0, dir); found && !isLocal {
+			edges = append(edges, dir)
+		}
+	}
+	es.SetEdgeMask(kvm.EdgesToMask(edges))
 }
 
 // yieldLocalSlave notifies a co-located Slave daemon (if running) to release any incoming
@@ -356,19 +393,13 @@ func (r *Router) yieldLocalSlave() {
 		r.daemon.opts.YieldLocalSlave()
 		return
 	}
-	if r.daemon.configDir == "" || r.daemon.opts.DisableIPC {
+	if r.daemon.opts.DisableIPC {
 		return
 	}
-	cli, err := ipc.NewClient(r.daemon.configDir, "slave")
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
 	var resp struct {
 		Yielded bool `json:"yielded"`
 	}
-	if err := cli.Post(ctx, "/v1/yield", map[string]any{}, &resp); err == nil && resp.Yielded {
+	if ok, _ := r.slaveIPC.Post(r.daemon.configDir, "slave", "/v1/yield", map[string]any{}, &resp); ok && resp.Yielded {
 		r.daemon.logger.Printf("yielded co-located slave remote focus before switching focus")
 	}
 }
@@ -407,7 +438,7 @@ func (r *Router) waitPendingRelease(peerID string) {
 	}
 }
 
-func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64) error {
+func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64, overDX, overDY int16) error {
 	r.yieldLocalSlave()
 	r.focusMu.Lock()
 	defer r.focusMu.Unlock()
@@ -457,6 +488,15 @@ func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64)
 	r.activeEnterSeq = seq
 	r.mu.Unlock()
 
+	// Enqueue crossing overshoot BEFORE enabling remote capture so local hook events
+	// captured right after entry never overtake the overshoot delta.
+	if overDX != 0 || overDY != 0 {
+		r.enqueueRemoteInput(peerID, seq, kvm.InputEvent{
+			Type: kvm.InputMouseMoveRel,
+			DX:   overDX,
+			DY:   overDY,
+		})
+	}
 	if r.capturer != nil {
 		_ = r.capturer.SetRemoteCapture(true, kvm.EdgeNone, 0)
 	}
@@ -468,33 +508,9 @@ func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64)
 }
 
 func (r *Router) enqueueClipboardWriteText(text string) {
-	r.clipWriteMu.Lock()
-	r.pendingClipText = text
-	r.hasPendingClipText = true
-	if r.clipWriteRunning {
-		r.clipWriteMu.Unlock()
-		return
-	}
-	r.clipWriteRunning = true
-	r.clipWriteMu.Unlock()
-
-	go func() {
-		for {
-			r.clipWriteMu.Lock()
-			if !r.hasPendingClipText {
-				r.clipWriteRunning = false
-				r.clipWriteMu.Unlock()
-				return
-			}
-			t := r.pendingClipText
-			r.pendingClipText = ""
-			r.hasPendingClipText = false
-			r.clipWriteMu.Unlock()
-			if err := r.clipboard.WriteText(t); err != nil {
-				r.daemon.logger.Printf("clipboard write text failed: %v", err)
-			}
-		}
-	}()
+	r.clipWriter.Enqueue(text, r.clipboard.WriteText, func(err error) {
+		r.daemon.logger.Printf("clipboard write text failed: %v", err)
+	})
 }
 
 func (r *Router) syncClipboardToPeer(peerID string, sess *tunnel.Session) {
@@ -544,7 +560,7 @@ func (r *Router) syncClipboardToPeer(peerID string, sess *tunnel.Session) {
 				return
 			}
 
-			xferCtx, done := r.startClipTransferCtx()
+			xferCtx, done := r.startClipPushCtx()
 			defer done()
 			tc, err := pc.dialFileStream(xferCtx)
 			if err != nil {
@@ -581,23 +597,28 @@ func (r *Router) syncClipboardToPeer(peerID string, sess *tunnel.Session) {
 
 	if text, err := r.clipboard.ReadText(); err == nil && text != "" {
 		r.clipMu.Lock()
-		if r.syncedPeerTexts == nil {
-			r.syncedPeerTexts = make(map[string]string)
-		}
 		alreadySent := r.syncedPeerTexts[peerID] == text && len(r.lastLocalClipPaths) == 0
-		if !alreadySent {
-			r.lastLocalClipPaths = nil
-			r.lastLocalClipSig = ""
-			r.lastLocalClipText = text
-			r.syncedPeerSigs = make(map[string]string)
-			r.syncedPeerTexts[peerID] = text
-			r.clipNote = ""
-		}
 		r.clipMu.Unlock()
 		if alreadySent {
 			return
 		}
-		_ = sess.SendClipboard(text)
+		if err := sess.SendClipboard(text); err != nil {
+			note := fmt.Sprintf("clipboard text sync failed: %v", err)
+			r.setClipNote(note)
+			r.daemon.logger.Printf("%s", note)
+			return
+		}
+		r.clipMu.Lock()
+		if r.syncedPeerTexts == nil {
+			r.syncedPeerTexts = make(map[string]string)
+		}
+		r.lastLocalClipPaths = nil
+		r.lastLocalClipSig = ""
+		r.lastLocalClipText = text
+		r.syncedPeerSigs = make(map[string]string)
+		r.syncedPeerTexts[peerID] = text
+		r.clipNote = ""
+		r.clipMu.Unlock()
 	}
 }
 
@@ -663,6 +684,7 @@ func (r *Router) switchPeerToPeer(fromPeerID string, expectedSeq uint64, toPeerI
 }
 
 func (r *Router) syncActivePeerConfig() {
+	r.syncMasterEdgeMask()
 	r.mu.Lock()
 	pid := r.activePeerID
 	r.mu.Unlock()
@@ -689,6 +711,7 @@ func (r *Router) syncActivePeerConfig() {
 	cfg := proto.InputConfigMsg{
 		LeaveEdges:   leaveStrs,
 		SwapCmdCtrl:  peer.SwapCmdCtrl,
+		KeyMap:       kvm.CloneKeyMapNames(peer.KeyMap),
 		MouseScale:   pc.effectiveMouseScale(peer),
 		ScrollScale:  peer.ScrollScale,
 		InvertScroll: peer.InvertScroll,
@@ -825,7 +848,7 @@ func (r *Router) onPeerClipFilesOffer(fromPeerID string, msg proto.ClipFilesOffe
 		if fromPC == nil {
 			return
 		}
-		xferCtx, done := r.startClipTransferCtx()
+		xferCtx, done := r.startClipPullCtx()
 		defer done()
 		tc, err := fromPC.dialFileStream(xferCtx)
 		if err != nil {
@@ -891,6 +914,7 @@ func (r *Router) onPeerClipFilesOffer(fromPeerID string, msg proto.ClipFilesOffe
 }
 
 func (r *Router) onPeerDisconnected(peerID string) {
+	r.syncMasterEdgeMask()
 	r.clipMu.Lock()
 	delete(r.syncedPeerSigs, peerID)
 	delete(r.syncedPeerTexts, peerID)
@@ -916,7 +940,7 @@ func (r *Router) FocusPeer(peerKey string) error {
 	if fromEdge == kvm.EdgeNone {
 		fromEdge = kvm.EdgeRight
 	}
-	return r.switchToPeer(peer.NodeID, fromEdge, 0.5)
+	return r.switchToPeer(peer.NodeID, fromEdge, 0.5, 0, 0)
 }
 
 // FocusLocal returns KVM focus immediately to the local Master machine.

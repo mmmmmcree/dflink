@@ -18,13 +18,15 @@ const (
 	qItemEnter
 	qItemReleaseAll
 	qItemConfig
+	qItemReset
 )
 
 type slaveQueueItem struct {
-	kind  qItemKind
-	input kvm.InputEvent
-	enter kvm.EnterParams
-	cfg   kvm.InjectorConfig
+	kind    qItemKind
+	input   kvm.InputEvent
+	enter   kvm.EnterParams
+	cfg     kvm.InjectorConfig
+	resetCh chan error
 }
 
 // slaveInputQueue decouples the TLS read loop from blocking OS input injection
@@ -198,6 +200,27 @@ func (q *slaveInputQueue) EnqueueConfig(cfg kvm.InjectorConfig) {
 	q.signal()
 }
 
+func (q *slaveInputQueue) EnqueueReset(ctx context.Context) error {
+	ch := make(chan error, 1)
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return q.injector.Reset(ctx)
+	}
+	q.dropMovesLocked()
+	q.appendLocked(slaveQueueItem{kind: qItemReset, resetCh: ch})
+	q.mu.Unlock()
+	q.signal()
+	select {
+	case err := <-ch:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-q.stopCh:
+		return context.Canceled
+	}
+}
+
 func (q *slaveInputQueue) ClearMoves() {
 	q.mu.Lock()
 	q.dropMovesLocked()
@@ -264,6 +287,11 @@ func (q *slaveInputQueue) run(ctx context.Context) {
 				_ = q.injector.ReleaseAll()
 			case qItemConfig:
 				_ = q.injector.UpdateConfig(it.cfg)
+			case qItemReset:
+				err := q.injector.Reset(ctx)
+				if it.resetCh != nil {
+					it.resetCh <- err
+				}
 			}
 		}
 		select {

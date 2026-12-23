@@ -26,6 +26,7 @@ type target struct {
 
 var allTargets = []target{
 	{goos: "windows", goarch: "amd64", output: "dflink-windows-amd64.exe"},
+	{goos: "windows", goarch: "386", output: "dflink-windows-386.exe"},
 	{goos: "linux", goarch: "amd64", output: "dflink-linux-amd64"},
 	{goos: "linux", goarch: "arm64", output: "dflink-linux-arm64"},
 	{goos: "darwin", goarch: "arm64", output: "dflink-darwin-arm64"},
@@ -82,6 +83,11 @@ func main() {
 		extraEnv := []string{}
 		if t.goos == "darwin" && runtime.GOOS == "darwin" {
 			cgo = "1"
+			extraEnv = append(extraEnv,
+				"MACOSX_DEPLOYMENT_TARGET=12.0",
+				"CGO_CFLAGS=-mmacosx-version-min=12.0",
+				"CGO_LDFLAGS=-mmacosx-version-min=12.0",
+			)
 			if t.goarch != runtime.GOARCH {
 				clangArch := t.goarch
 				if clangArch == "amd64" {

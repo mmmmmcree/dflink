@@ -15,21 +15,26 @@ type linuxInjector struct {
 	cfgW           int
 	cfgH           int
 	bounds         Rect
-	kmDev          *os.File // keyboard + relative mouse
-	absDev         *os.File // absolute pointer warping
+	kmDev          *os.File // keyboard + relative mouse fallback
+	absDev         *os.File // absolute pointer (eliminates double acceleration)
 	onLeave        func(edge Edge, normPos float64)
 	vx             float64
 	vy             float64
+	lastAbsX       int32
+	lastAbsY       int32
+	hasLastAbs     bool
 	remX           float64
 	remY           float64
 	leaveMask      uint8
 	swapCmdCtrl    bool
+	keyMap         map[uint16]uint16
 	mouseScale     float64
 	scrollScale    float64
 	invertScroll   bool
 	cooldownEndMs  int64
 	wheelYAccum    float64
 	wheelXAccum    float64
+	lastInputErr   string
 	pressedKeys    map[uint16]struct{}
 	pressedButtons map[uint8]struct{}
 }
@@ -55,6 +60,20 @@ func (in *linuxInjector) CoordScale() float64 {
 	return detectLinuxCoordScale()
 }
 
+func (in *linuxInjector) LastInputError() string {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.lastInputErr
+}
+
+func (in *linuxInjector) recordWriteErrLocked(err error) {
+	if err != nil {
+		in.lastInputErr = err.Error()
+	} else {
+		in.lastInputErr = ""
+	}
+}
+
 func (in *linuxInjector) Start(_ context.Context, onLeave func(edge Edge, normPos float64)) error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -64,10 +83,12 @@ func (in *linuxInjector) Start(_ context.Context, onLeave func(edge Edge, normPo
 	}
 	km, ad, err := openUInputDevices()
 	if err != nil {
+		in.lastInputErr = err.Error()
 		return err
 	}
 	in.kmDev = km
 	in.absDev = ad
+	in.lastInputErr = ""
 	in.bounds = detectLinuxScreenRect(in.cfgW, in.cfgH)
 	return nil
 }
@@ -78,6 +99,43 @@ func (in *linuxInjector) ScreenBounds() Rect {
 	return in.bounds
 }
 
+func (in *linuxInjector) pixelToAbsLocked(x, y float64) (int32, int32) {
+	b := in.bounds
+	ax := int32(ClampFloat(math.Round((x-float64(b.X))/float64(maxInt(b.W-1, 1))*65535.0), 0, 65535))
+	ay := int32(ClampFloat(math.Round((y-float64(b.Y))/float64(maxInt(b.H-1, 1))*65535.0), 0, 65535))
+	return ax, ay
+}
+
+// emitAbsPointLocked sends ABS_X/ABS_Y. When forceNudge is true, it emits a 1-unit
+// nudge first whenever an axis matches its previous value so Linux's input core
+// never silently deduplicates repeated Enter() warps to the same edge/position.
+func (in *linuxInjector) emitAbsPointLocked(ax, ay int32, forceNudge bool) error {
+	if in.absDev == nil {
+		return nil
+	}
+	if forceNudge && in.hasLastAbs && (ax == in.lastAbsX || ay == in.lastAbsY) {
+		nx := ax ^ 1
+		ny := ay ^ 1
+		if nx > 65535 {
+			nx = ax - 1
+		}
+		if ny > 65535 {
+			ny = ay - 1
+		}
+		_ = emitLinuxEvent(in.absDev, evAbs, absX, nx)
+		_ = emitLinuxEvent(in.absDev, evAbs, absY, ny)
+		_ = emitLinuxSyn(in.absDev)
+	}
+	_ = emitLinuxEvent(in.absDev, evAbs, absX, ax)
+	_ = emitLinuxEvent(in.absDev, evAbs, absY, ay)
+	err := emitLinuxSyn(in.absDev)
+	in.lastAbsX = ax
+	in.lastAbsY = ay
+	in.hasLastAbs = true
+	in.recordWriteErrLocked(err)
+	return err
+}
+
 func (in *linuxInjector) Enter(p EnterParams) error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -85,29 +143,28 @@ func (in *linuxInjector) Enter(p EnterParams) error {
 		return nil
 	}
 	in.bounds = detectLinuxScreenRect(in.cfgW, in.cfgH)
-	x, y := in.bounds.EdgeEntryPoint(p.EntryEdge, p.NormPos, 16)
+	x, y := in.bounds.EdgeEntryPoint(p.EntryEdge, p.NormPos, 6)
 	in.vx, in.vy = float64(x), float64(y)
 	in.remX, in.remY = 0, 0
 	in.leaveMask = EdgesToMask(p.LeaveEdges)
 	in.swapCmdCtrl = p.SwapCmdCtrl
+	in.keyMap = cloneKeyMapCodes(p.KeyMap)
 	in.mouseScale = NormalizeScale(p.MouseScale)
 	in.scrollScale = NormalizeScale(p.ScrollScale)
 	in.invertScroll = p.InvertScroll
-	in.cooldownEndMs = time.Now().UnixMilli() + 300
+	in.cooldownEndMs = time.Now().UnixMilli() + 60
 	in.wheelXAccum = 0
 	in.wheelYAccum = 0
 
-	ax := int32(float64(x-in.bounds.X) / float64(maxInt(in.bounds.W-1, 1)) * 65535.0)
-	ay := int32(float64(y-in.bounds.Y) / float64(maxInt(in.bounds.H-1, 1)) * 65535.0)
-	_ = emitLinuxEvent(in.absDev, evAbs, absX, ax)
-	_ = emitLinuxEvent(in.absDev, evAbs, absY, ay)
-	return emitLinuxSyn(in.absDev)
+	ax, ay := in.pixelToAbsLocked(in.vx, in.vy)
+	return in.emitAbsPointLocked(ax, ay, true)
 }
 
 func (in *linuxInjector) UpdateConfig(cfg InjectorConfig) error {
 	in.mu.Lock()
 	in.leaveMask = EdgesToMask(cfg.LeaveEdges)
 	in.swapCmdCtrl = cfg.SwapCmdCtrl
+	in.keyMap = cloneKeyMapCodes(cfg.KeyMap)
 	in.mouseScale = NormalizeScale(cfg.MouseScale)
 	in.scrollScale = NormalizeScale(cfg.ScrollScale)
 	in.invertScroll = cfg.InvertScroll
@@ -140,8 +197,7 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 			if hit != EdgeNone && in.onLeave != nil {
 				pos := b.EdgeNormPos(hit, int(math.Round(in.vx)), int(math.Round(in.vy)))
 				cb := in.onLeave
-				// Keep leaveMask and retry after cooldown so a missed leave can never trap focus.
-				in.cooldownEndMs = time.Now().UnixMilli() + 250
+				in.cooldownEndMs = time.Now().UnixMilli() + 120
 				in.mu.Unlock()
 				cb(hit, pos)
 				return nil
@@ -149,6 +205,13 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		}
 		in.vx = ClampFloat(nx, float64(b.X), float64(b.X+maxInt(b.W-1, 0)))
 		in.vy = ClampFloat(ny, float64(b.Y), float64(b.Y+maxInt(b.H-1, 0)))
+		if ad != nil {
+			// Absolute pointer injection avoids libinput double acceleration and vx/vy drift.
+			ax, ay := in.pixelToAbsLocked(in.vx, in.vy)
+			err := in.emitAbsPointLocked(ax, ay, false)
+			in.mu.Unlock()
+			return err
+		}
 		in.remX += sdx
 		in.remY += sdy
 		ex := int32(math.Trunc(in.remX))
@@ -162,6 +225,7 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		_ = emitLinuxEvent(km, evRel, relX, ex)
 		_ = emitLinuxEvent(km, evRel, relY, ey)
 		err := emitLinuxSyn(km)
+		in.recordWriteErrLocked(err)
 		in.mu.Unlock()
 		return err
 
@@ -173,9 +237,7 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		in.vx = float64(in.bounds.X) + float64(ev.NX)/65535.0*float64(maxInt(in.bounds.W-1, 0))
 		in.vy = float64(in.bounds.Y) + float64(ev.NY)/65535.0*float64(maxInt(in.bounds.H-1, 0))
 		in.remX, in.remY = 0, 0
-		_ = emitLinuxEvent(ad, evAbs, absX, int32(ev.NX))
-		_ = emitLinuxEvent(ad, evAbs, absY, int32(ev.NY))
-		err := emitLinuxSyn(ad)
+		err := in.emitAbsPointLocked(int32(ev.NX), int32(ev.NY), false)
 		in.mu.Unlock()
 		return err
 
@@ -194,6 +256,7 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		}
 		_ = emitLinuxEvent(km, evKey, code, val)
 		err := emitLinuxSyn(km)
+		in.recordWriteErrLocked(err)
 		in.mu.Unlock()
 		return err
 
@@ -232,12 +295,13 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		var err error
 		if emitted {
 			err = emitLinuxSyn(km)
+			in.recordWriteErrLocked(err)
 		}
 		in.mu.Unlock()
 		return err
 
 	case InputKey:
-		code := ApplySwapCmdCtrl(ev.Code, in.swapCmdCtrl)
+		code := ApplyKeyMap(ev.Code, in.swapCmdCtrl, in.keyMap)
 		val := int32(0)
 		if ev.Down {
 			val = 1
@@ -247,6 +311,7 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		}
 		_ = emitLinuxEvent(km, evKey, code, val)
 		err := emitLinuxSyn(km)
+		in.recordWriteErrLocked(err)
 		in.mu.Unlock()
 		return err
 	}
@@ -299,6 +364,7 @@ func (in *linuxInjector) Stop() error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.leaveMask = 0
+	in.hasLastAbs = false
 	_ = in.releaseAllLocked()
 	if in.kmDev != nil {
 		_ = ioctlVal(in.kmDev.Fd(), uiDevDestroy, 0)

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"dflink/internal/config"
@@ -192,6 +193,11 @@ func NewClient(configDir, role string) (*Client, error) {
 	}, nil
 }
 
+// Info returns the loaded IPC endpoint metadata.
+func (c *Client) Info() Info {
+	return c.info
+}
+
 // Get sends an authenticated GET request and decodes JSON into out.
 func (c *Client) Get(ctx context.Context, path string, out any) error {
 	return c.do(ctx, http.MethodGet, path, nil, out)
@@ -242,4 +248,48 @@ func (c *Client) do(ctx context.Context, method, path string, in any, out any) e
 		return fmt.Errorf("ipc error %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
 	return nil
+}
+
+// CoLocatedCaller sends low-timeout IPC notifications to a co-located peer daemon
+// (e.g. Master yielding a co-located Slave) while suppressing retries against a dead
+// PID:Port:Token tuple for 5 seconds so screen crossings never stall.
+type CoLocatedCaller struct {
+	mu        sync.Mutex
+	deadKey   string
+	deadUntil time.Time
+}
+
+// Post calls path on the co-located role daemon if running. It returns (true, nil)
+// on success, (false, nil) when absent or suppressed, and (false, err) on failure.
+func (c *CoLocatedCaller) Post(configDir, role, path string, in, out any) (bool, error) {
+	if configDir == "" {
+		return false, nil
+	}
+	cli, err := NewClient(configDir, role)
+	if err != nil {
+		return false, nil
+	}
+	info := cli.Info()
+	key := fmt.Sprintf("%d:%d:%s", info.PID, info.Port, info.Token)
+	c.mu.Lock()
+	skip := key == c.deadKey && time.Now().Before(c.deadUntil)
+	c.mu.Unlock()
+	if skip {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := cli.Post(ctx, path, in, out); err == nil {
+		c.mu.Lock()
+		c.deadKey = ""
+		c.deadUntil = time.Time{}
+		c.mu.Unlock()
+		return true, nil
+	} else {
+		c.mu.Lock()
+		c.deadKey = key
+		c.deadUntil = time.Now().Add(5 * time.Second)
+		c.mu.Unlock()
+		return false, err
+	}
 }

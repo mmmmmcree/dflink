@@ -31,16 +31,16 @@ type Options struct {
 	WriteTimeout time.Duration
 	SendPings    bool
 
-	OnInput       func(ev kvm.InputEvent)
-	OnEnter       func(msg proto.EnterMsg)
-	OnLeave       func(msg proto.LeaveMsg)
-	OnReleaseAll  func()
+	OnInput          func(ev kvm.InputEvent)
+	OnEnter          func(msg proto.EnterMsg)
+	OnLeave          func(msg proto.LeaveMsg)
+	OnReleaseAll     func()
 	OnInputConfig    func(msg proto.InputConfigMsg)
 	OnClipboard      func(text string)
 	OnClipFilesOffer func(msg proto.ClipFilesOfferMsg)
 	OnScreenInfo     func(msg proto.ScreenInfoMsg)
-	OnCmdReset    func(msg proto.CmdResetMsg) proto.CmdResultMsg
-	OnStatus      func(msg proto.StatusMsg)
+	OnCmdReset       func(msg proto.CmdResetMsg) proto.CmdResultMsg
+	OnStatus         func(msg proto.StatusMsg)
 }
 
 // Session wraps a TLS 1.3 connection with length-prefixed framing, monotonic keepalive pings,

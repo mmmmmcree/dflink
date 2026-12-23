@@ -54,23 +54,25 @@ type HelloAckMsg struct {
 }
 
 type EnterMsg struct {
-	Edge         string   `json:"edge"`                  // edge crossed on slave (left|right|up|down)
-	Pos          float64  `json:"pos"`                   // normalized 0..1 coordinate along edge
-	ReturnEdge   string   `json:"return_edge"`           // legacy single edge on slave that returns to master
-	LeaveEdges   []string `json:"leave_edges,omitempty"` // all connected neighbor edges on slave
-	SwapCmdCtrl  bool     `json:"swap_cmd_ctrl,omitempty"`
-	MouseScale   float64  `json:"mouse_scale,omitempty"`
-	ScrollScale  float64  `json:"scroll_scale,omitempty"`
-	InvertScroll bool     `json:"invert_scroll,omitempty"`
-	Seq          uint64   `json:"seq,omitempty"`
+	Edge         string            `json:"edge"`                  // edge crossed on slave (left|right|up|down)
+	Pos          float64           `json:"pos"`                   // normalized 0..1 coordinate along edge
+	ReturnEdge   string            `json:"return_edge"`           // legacy single edge on slave that returns to master
+	LeaveEdges   []string          `json:"leave_edges,omitempty"` // all connected neighbor edges on slave
+	SwapCmdCtrl  bool              `json:"swap_cmd_ctrl,omitempty"`
+	KeyMap       map[string]string `json:"key_map,omitempty"`
+	MouseScale   float64           `json:"mouse_scale,omitempty"`
+	ScrollScale  float64           `json:"scroll_scale,omitempty"`
+	InvertScroll bool              `json:"invert_scroll,omitempty"`
+	Seq          uint64            `json:"seq,omitempty"`
 }
 
 type InputConfigMsg struct {
-	LeaveEdges   []string `json:"leave_edges,omitempty"`
-	SwapCmdCtrl  bool     `json:"swap_cmd_ctrl,omitempty"`
-	MouseScale   float64  `json:"mouse_scale,omitempty"`
-	ScrollScale  float64  `json:"scroll_scale,omitempty"`
-	InvertScroll bool     `json:"invert_scroll,omitempty"`
+	LeaveEdges   []string          `json:"leave_edges,omitempty"`
+	SwapCmdCtrl  bool              `json:"swap_cmd_ctrl,omitempty"`
+	KeyMap       map[string]string `json:"key_map,omitempty"`
+	MouseScale   float64           `json:"mouse_scale,omitempty"`
+	ScrollScale  float64           `json:"scroll_scale,omitempty"`
+	InvertScroll bool              `json:"invert_scroll,omitempty"`
 }
 
 type LeaveMsg struct {

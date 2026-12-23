@@ -452,6 +452,7 @@ func TestWinInjectorRetriesSendInputAfterDesktopSwitch(t *testing.T) {
 	}
 
 	_ = in.Start(context.Background(), nil)
+	in.ensureDesktopSynced(1000, true) // prime prior desktop sync as slaveInputQueue would
 	switched = false
 	sendCalls = 0
 	_ = in.Inject(InputEvent{Type: InputMouseButton, Button: ButtonLeft, Down: true})

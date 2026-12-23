@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"dflink/internal/config"
 	"dflink/internal/version"
 )
 
@@ -498,37 +499,5 @@ func downloadToTemp(ctx context.Context, client *http.Client, reqURL, dir string
 }
 
 func replaceBinary(tmpPath, targetPath string) error {
-	if runtime.GOOS != "windows" {
-		if err := os.Rename(tmpPath, targetPath); err != nil {
-			return fmt.Errorf("replace %s: %w", targetPath, err)
-		}
-		return nil
-	}
-	// Windows cannot overwrite a running executable directly; rename it to .old (or .old.<ts> if locked).
-	if err := os.Rename(tmpPath, targetPath); err == nil {
-		return nil
-	}
-	oldPath := targetPath + ".old"
-	_ = os.Remove(oldPath)
-	hadOrig := false
-	if err := os.Rename(targetPath, oldPath); err == nil {
-		hadOrig = true
-	} else if errors.Is(err, os.ErrNotExist) {
-		// Nothing to back up.
-	} else {
-		oldPath = fmt.Sprintf("%s.old.%d", targetPath, time.Now().UnixNano())
-		if err2 := os.Rename(targetPath, oldPath); err2 == nil {
-			hadOrig = true
-		} else {
-			return fmt.Errorf("rename running binary %s: %w (fallback err: %v)", targetPath, err, err2)
-		}
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		if hadOrig {
-			_ = os.Rename(oldPath, targetPath)
-		}
-		return fmt.Errorf("install updated binary %s: %w", targetPath, err)
-	}
-	_ = os.Remove(oldPath) // best effort; succeeds if target wasn't running
-	return nil
+	return config.RenameOverwrite(tmpPath, targetPath)
 }

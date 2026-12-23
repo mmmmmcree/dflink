@@ -201,3 +201,174 @@ func TestWinCapturerFallsBackToRawInputWhenClippedInRemoteMode(t *testing.T) {
 		t.Fatalf("expected no double-emit from WM_INPUT after unclip, got %+v", evs)
 	}
 }
+
+func TestWinCapturerNoOppositeDirectionRawDebt(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	c, now := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
+	c.rawInputActive.Store(true)
+	c.rawSeenRel.Store(true)
+
+	// Continuous rightward motion (+500 counts) with no 150ms pause, then immediate reversal left (-10 counts).
+	c.handleLocalMouseMove(200, 500)
+	c.handleRawMouseDelta(500, 0)
+	*now += 10
+	c.handleRawMouseDelta(-10, 0)
+	*now += 10
+	c.handleLocalMouseMove(0, 500)
+
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Kind != CaptureEdgeHit || evs[0].Edge != EdgeLeft {
+		t.Fatalf("expected immediate EdgeLeft with no opposite-direction raw debt, got %+v", evs)
+	}
+}
+
+func TestWinCapturerHookBeforeRawInputPendingEdge(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	c, now := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
+	c.rawInputActive.Store(true)
+	c.rawSeenRel.Store(true)
+
+	// Prime inside desktop, then simulate >150ms idle.
+	c.handleLocalMouseMove(10, 500)
+	*now += 300
+
+	// WH_MOUSE_LL arrives BEFORE WM_INPUT: must hold pending edge, not emit yet.
+	c.handleLocalMouseMove(-12, 500)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected no emit before confirming WM_INPUT, got %+v", evs)
+	}
+
+	// Confirming WM_INPUT arrives 1ms later -> emits EdgeLeft with OvershootDX=-12.
+	*now += 1
+	c.handleRawMouseDelta(-15, 0)
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Kind != CaptureEdgeHit || evs[0].Edge != EdgeLeft || evs[0].OvershootDX != -12 {
+		t.Fatalf("expected pending EdgeLeft with OvershootDX=-12, got %+v", evs)
+	}
+
+	// Opposite WM_INPUT must cancel pending edge.
+	*now += 300
+	c.handleLocalMouseMove(10, 500)
+	c.handleLocalMouseMove(-8, 500)
+	*now += 1
+	c.handleRawMouseDelta(10, 0)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected opposite WM_INPUT to cancel pending edge, got %+v", evs)
+	}
+
+	// Synthetic warp with NO WM_INPUT must emit nothing.
+	*now += 300
+	c.handleLocalMouseMove(10, 500)
+	c.handleLocalMouseMove(-8, 500)
+	*now += winPendingEdgeMaxAgeMs + 5
+	c.handleRawMouseDelta(-10, 0)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected expired pending edge not to emit, got %+v", evs)
+	}
+}
+
+func TestWinCapturerDeceleratingUnclampedOvershootTriggersEdge(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	c, now := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
+	c.rawInputActive.Store(true)
+	c.rawSeenRel.Store(true)
+	c.cooldownEnd.Store(1050)
+
+	// Blocked during cooldown with large unclamped overshoot x=-30.
+	c.handleLocalMouseMove(-30, 500)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected blocked during cooldown, got %+v", evs)
+	}
+
+	// After cooldown, slower push x=-10 must still trigger EdgeLeft with OvershootDX=-10.
+	*now = 1060
+	c.handleRawMouseDelta(-10, 0)
+	c.handleLocalMouseMove(-10, 500)
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Kind != CaptureEdgeHit || evs[0].Edge != EdgeLeft || evs[0].OvershootDX != -10 {
+		t.Fatalf("expected EdgeLeft on decelerating overshoot x=-10, got %+v", evs)
+	}
+}
+
+func TestWinCapturerEdgeMaskIgnoresUnconnectedEdgesAndCooldown(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	c, now := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
+	c.rawInputActive.Store(true)
+	c.rawSeenRel.Store(true)
+	c.SetEdgeMask(EdgeBit(EdgeLeft))
+
+	// Grazing top edge (unconnected) with upward raw delta must emit nothing and arm NO cooldown.
+	c.handleLocalMouseMove(100, 10)
+	c.handleRawMouseDelta(0, -20)
+	*now += 5
+	c.handleLocalMouseMove(100, 0)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected unconnected top edge ignored, got %+v", evs)
+	}
+
+	// 10ms later hitting connected left edge must immediately emit EdgeLeft.
+	*now += 10
+	c.handleRawMouseDelta(-20, 0)
+	c.handleLocalMouseMove(0, 0)
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Kind != CaptureEdgeHit || evs[0].Edge != EdgeLeft {
+		t.Fatalf("expected immediate EdgeLeft without cooldown poison, got %+v", evs)
+	}
+}
+
+func TestWinCapturerPreWarpJumpGuard(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	curX, curY := 1920, 1080
+	c, now := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
+	c.getCursorPos = func() (int, int, bool) { return curX, curY, true }
+	c.remoteActive.Store(true)
+	c.remoteEnterGuardUntil.Store(*now + winRemoteEnterGuardMs)
+
+	// Multiple consecutive pre-warp artifact jumps (-1920px) within 50ms must all be dropped.
+	for i := 0; i < 3; i++ {
+		*now += 2
+		c.handleRemoteHookMouseMove(0, 1080)
+	}
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("expected consecutive huge pre-warp jumps dropped, got %+v", evs)
+	}
+
+	// Subsequent normal move (-45px) must be emitted cleanly and clear the guard.
+	*now += 2
+	c.handleRemoteHookMouseMove(1875, 1080)
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Kind != CaptureInput || evs[0].Input.DX != -45 || evs[0].Input.DY != 0 {
+		t.Fatalf("expected normal DX=-45 after jump guard cleared, got %+v", evs)
+	}
+	if c.remoteEnterGuardUntil.Load() != 0 {
+		t.Fatalf("expected guard cleared after normal move")
+	}
+
+	// Guard also expires naturally after winRemoteEnterGuardMs.
+	c.remoteEnterGuardUntil.Store(*now + winRemoteEnterGuardMs)
+	*now += winRemoteEnterGuardMs + 1
+	c.handleRemoteHookMouseMove(1000, 1080)
+	evs = drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Input.DX != -920 {
+		t.Fatalf("expected move emitted after guard expired, got %+v", evs)
+	}
+}
+
+func TestWinCapturerCornerOvershootPriority(t *testing.T) {
+	bounds := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	c, now := newTestWinCapturer(bounds, 1000, func() (Rect, bool) { return bounds, true })
+	c.rawInputActive.Store(true)
+	c.rawSeenRel.Store(true)
+	c.SetEdgeMask(EdgeBit(EdgeLeft) | EdgeBit(EdgeUp))
+
+	// Cursor sits on left edge (x=0, y=10) then slides straight UP past top edge (x=0, y=-15).
+	c.handleLocalMouseMove(0, 10)
+	c.handleRawMouseDelta(0, -25)
+	*now += 5
+	c.handleLocalMouseMove(0, -15)
+
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Kind != CaptureEdgeHit || evs[0].Edge != EdgeUp || evs[0].OvershootDY != -15 {
+		t.Fatalf("expected EdgeUp with OvershootDY=-15 at corner, got %+v", evs)
+	}
+}

@@ -22,22 +22,23 @@ const (
 
 // PeerRecord stores a paired slave machine on the master side.
 type PeerRecord struct {
-	NodeID       string  `json:"node_id"`
-	Name         string  `json:"name"`
-	Fingerprint  string  `json:"fingerprint"`
-	PublicKey    string  `json:"public_key"`
-	Position     string  `json:"position,omitempty"` // canonical "(x,y)" or legacy left|right|up|down
-	PosX         *int    `json:"pos_x,omitempty"`
-	PosY         *int    `json:"pos_y,omitempty"`
-	SwapCmdCtrl  bool    `json:"swap_cmd_ctrl,omitempty"`
-	MouseScale   float64 `json:"mouse_scale,omitempty"`   // 0 = auto (1.0x multiplier on auto DPI scale)
-	ScrollScale  float64 `json:"scroll_scale,omitempty"`  // 0 = 1.0x default
-	InvertScroll bool    `json:"invert_scroll,omitempty"` // invert wheel direction
-	LastIP       string  `json:"last_ip,omitempty"`
-	ControlPort  int     `json:"control_port"`
-	Hostname     string  `json:"hostname,omitempty"`
-	Enabled      bool    `json:"enabled"`
-	LastSeen     string  `json:"last_seen,omitempty"`
+	NodeID       string            `json:"node_id"`
+	Name         string            `json:"name"`
+	Fingerprint  string            `json:"fingerprint"`
+	PublicKey    string            `json:"public_key"`
+	Position     string            `json:"position,omitempty"` // canonical "(x,y)" or legacy left|right|up|down
+	PosX         *int              `json:"pos_x,omitempty"`
+	PosY         *int              `json:"pos_y,omitempty"`
+	SwapCmdCtrl  bool              `json:"swap_cmd_ctrl,omitempty"`
+	KeyMap       map[string]string `json:"key_map,omitempty"`
+	MouseScale   float64           `json:"mouse_scale,omitempty"`   // 0 = auto (1.0x multiplier on auto DPI scale)
+	ScrollScale  float64           `json:"scroll_scale,omitempty"`  // 0 = 1.0x default
+	InvertScroll bool              `json:"invert_scroll,omitempty"` // invert wheel direction
+	LastIP       string            `json:"last_ip,omitempty"`
+	ControlPort  int               `json:"control_port"`
+	Hostname     string            `json:"hostname,omitempty"`
+	Enabled      bool              `json:"enabled"`
+	LastSeen     string            `json:"last_seen,omitempty"`
 }
 
 // FormatCoord formats grid coordinates as "(x,y)".
@@ -124,23 +125,37 @@ type MasterConfig struct {
 	Peers            []PeerRecord `json:"peers"`
 }
 
-// EffectiveClipFileMaxBytes returns the automatic clipboard file transfer size cap in bytes (0 = disabled).
-func (c *MasterConfig) EffectiveClipFileMaxBytes() int64 {
-	if c == nil || !c.ClipboardSync || c.ClipFileMaxMB < 0 {
+func effectiveClipFileMaxBytes(enabled bool, maxMB int) int64 {
+	if !enabled || maxMB < 0 {
 		return 0
 	}
-	if c.ClipFileMaxMB == 0 {
+	if maxMB == 0 {
 		return int64(DefaultClipFileMaxMB) << 20
 	}
-	return int64(c.ClipFileMaxMB) << 20
+	return int64(maxMB) << 20
+}
+
+func effectiveClipFileMaxFiles(maxFiles int) int {
+	if maxFiles <= 0 {
+		return DefaultClipFileMaxFiles
+	}
+	return maxFiles
+}
+
+// EffectiveClipFileMaxBytes returns the automatic clipboard file transfer size cap in bytes (0 = disabled).
+func (c *MasterConfig) EffectiveClipFileMaxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	return effectiveClipFileMaxBytes(c.ClipboardSync, c.ClipFileMaxMB)
 }
 
 // EffectiveClipFileMaxFiles returns the automatic clipboard file count cap.
 func (c *MasterConfig) EffectiveClipFileMaxFiles() int {
-	if c == nil || c.ClipFileMaxFiles <= 0 {
+	if c == nil {
 		return DefaultClipFileMaxFiles
 	}
-	return c.ClipFileMaxFiles
+	return effectiveClipFileMaxFiles(c.ClipFileMaxFiles)
 }
 
 // TrustedMaster stores a paired master machine on the slave side.
@@ -168,21 +183,18 @@ type SlaveConfig struct {
 
 // EffectiveClipFileMaxBytes returns the automatic clipboard file transfer size cap in bytes (0 = disabled).
 func (c *SlaveConfig) EffectiveClipFileMaxBytes() int64 {
-	if c == nil || !c.ClipboardSync || c.ClipFileMaxMB < 0 {
+	if c == nil {
 		return 0
 	}
-	if c.ClipFileMaxMB == 0 {
-		return int64(DefaultClipFileMaxMB) << 20
-	}
-	return int64(c.ClipFileMaxMB) << 20
+	return effectiveClipFileMaxBytes(c.ClipboardSync, c.ClipFileMaxMB)
 }
 
 // EffectiveClipFileMaxFiles returns the automatic clipboard file count cap.
 func (c *SlaveConfig) EffectiveClipFileMaxFiles() int {
-	if c == nil || c.ClipFileMaxFiles <= 0 {
+	if c == nil {
 		return DefaultClipFileMaxFiles
 	}
-	return c.ClipFileMaxFiles
+	return effectiveClipFileMaxFiles(c.ClipFileMaxFiles)
 }
 
 func defaultHostName() string {
@@ -217,6 +229,23 @@ func applyMasterDefaults(cfg *MasterConfig) {
 			cfg.Peers[i].ControlPort = cfg.ControlPort
 		}
 		cfg.Peers[i].Fingerprint = strings.ToLower(cfg.Peers[i].Fingerprint)
+		if len(cfg.Peers[i].KeyMap) > 0 {
+			norm := make(map[string]string, len(cfg.Peers[i].KeyMap))
+			for k, v := range cfg.Peers[i].KeyMap {
+				nk := strings.ToLower(strings.TrimSpace(k))
+				nv := strings.ToLower(strings.TrimSpace(v))
+				if nk != "" && nv != "" {
+					norm[nk] = nv
+				}
+			}
+			if len(norm) > 0 {
+				cfg.Peers[i].KeyMap = norm
+			} else {
+				cfg.Peers[i].KeyMap = nil
+			}
+		} else {
+			cfg.Peers[i].KeyMap = nil
+		}
 		NormalizePeerCoords(&cfg.Peers[i])
 	}
 }
@@ -309,6 +338,42 @@ func SaveSlaveConfig(configDir string, cfg *SlaveConfig) error {
 	return SaveJSON(SlaveConfigPath(configDir), cfg)
 }
 
+// RenameOverwrite atomically replaces finalPath with tmpPath, retrying briefly and
+// falling back to a backup-swap on Windows where os.Rename cannot overwrite existing files.
+func RenameOverwrite(tmpPath, finalPath string) error {
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		renameErr = os.Rename(tmpPath, finalPath)
+		if renameErr == nil {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	bakPath := finalPath + ".bak"
+	_ = os.Remove(bakPath)
+	hadOrig := false
+	if err := os.Rename(finalPath, bakPath); err == nil {
+		hadOrig = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		bakPath = fmt.Sprintf("%s.bak.%d", finalPath, time.Now().UnixNano())
+		if err2 := os.Rename(finalPath, bakPath); err2 == nil {
+			hadOrig = true
+		} else {
+			return fmt.Errorf("rename %s -> %s: %w (backup err: %v)", tmpPath, finalPath, renameErr, err2)
+		}
+	}
+	if err2 := os.Rename(tmpPath, finalPath); err2 != nil {
+		if hadOrig {
+			_ = os.Rename(bakPath, finalPath)
+		}
+		return fmt.Errorf("rename fallback %s -> %s: %w", tmpPath, finalPath, err2)
+	}
+	if hadOrig {
+		_ = os.Remove(bakPath) // best effort on Windows if target was a running exe
+	}
+	return nil
+}
+
 // SaveJSON writes v as pretty-printed JSON to path atomically (mode 0600).
 // Handles Windows rename overwrite semantics gracefully.
 func SaveJSON(path string, v any) error {
@@ -347,32 +412,8 @@ func SaveJSON(path string, v any) error {
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
-	var renameErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		renameErr = os.Rename(tmpName, path)
-		if renameErr == nil {
-			cleanup = false
-			return nil
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	// Windows fallback using backup-swap so an interrupted rename never loses the original file.
-	bakPath := path + ".bak"
-	_ = os.Remove(bakPath)
-	hadOrig := false
-	if err := os.Rename(path, bakPath); err == nil {
-		hadOrig = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("rename %s -> %s: %w", tmpName, path, renameErr)
-	}
-	if err2 := os.Rename(tmpName, path); err2 != nil {
-		if hadOrig {
-			_ = os.Rename(bakPath, path)
-		}
-		return fmt.Errorf("rename fallback %s -> %s: %w", tmpName, path, err2)
-	}
-	if hadOrig {
-		_ = os.Remove(bakPath)
+	if err := RenameOverwrite(tmpName, path); err != nil {
+		return err
 	}
 	cleanup = false
 	return nil
