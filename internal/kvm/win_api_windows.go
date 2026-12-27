@@ -35,6 +35,13 @@ var (
 	procSendMessageTimeoutW           = modUser32.NewProc("SendMessageTimeoutW")
 	procGetCursorPos                  = modUser32.NewProc("GetCursorPos")
 	procSetCursorPos                  = modUser32.NewProc("SetCursorPos")
+	procGetCursorInfo                 = modUser32.NewProc("GetCursorInfo")
+	procSetCursor                     = modUser32.NewProc("SetCursor")
+	procCreateCursor                  = modUser32.NewProc("CreateCursor")
+	procDestroyCursor                 = modUser32.NewProc("DestroyCursor")
+	procSetWindowPos                  = modUser32.NewProc("SetWindowPos")
+	procShowWindow                    = modUser32.NewProc("ShowWindow")
+	procSetLayeredWindowAttributes    = modUser32.NewProc("SetLayeredWindowAttributes")
 	procSendInput                     = modUser32.NewProc("SendInput")
 	procGetAsyncKeyState              = modUser32.NewProc("GetAsyncKeyState")
 	procRegisterClassExW              = modUser32.NewProc("RegisterClassExW")
@@ -104,13 +111,37 @@ const (
 	smCYVirtualScreen = 79
 	smCXScreen        = 0
 	smCYScreen        = 1
+	smCXCursor        = 13
+	smCYCursor        = 14
+
+	wsPopup        = 0x80000000
+	wsExTopMost    = 0x00000008
+	wsExToolWindow = 0x00000080
+	wsExLayered    = 0x00080000
+	wsExNoActivate = 0x08000000
+	hwndTopMost    = ^uintptr(0)
+	swpNoSize      = 0x0001
+	swpNoMove      = 0x0002
+	swpNoZOrder    = 0x0004
+	swpNoActivate  = 0x0010
+	swpShowWindow  = 0x0040
+	swpHideWindow  = 0x0080
+	swHide         = 0
+	lwaAlpha       = 0x00000002
+	htClient       = 1
+	maNoActivate   = 3
+	cursorShowing  = 0x00000001
 
 	whKeyboardLL = 13
 	whMouseLL    = 14
 
-	wmQuit           = 0x0012
-	wmInput          = 0x00FF
-	wmAppRunClipTask = 0x8001
+	wmQuit                = 0x0012
+	wmSetCursor           = 0x0020
+	wmMouseActivate       = 0x0021
+	wmNcHitTest           = 0x0084
+	wmInput               = 0x00FF
+	wmAppRunClipTask      = 0x8001
+	wmAppSetCursorOverlay = 0x8002
 	smtoAbortIfHung  = 0x0002
 	wmKeyDown        = 0x0100
 	wmKeyUp          = 0x0101
@@ -249,6 +280,13 @@ type winPoint struct {
 	Y int32
 }
 
+type winCursorInfo struct {
+	CbSize      uint32
+	Flags       uint32
+	HCursor     uintptr
+	PtScreenPos winPoint
+}
+
 type winMsg struct {
 	HWnd    uintptr
 	Message uint32
@@ -356,6 +394,47 @@ func winGetCursorPos() (int, int, bool) {
 	var pt winPoint
 	r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	return int(pt.X), int(pt.Y), r != 0
+}
+
+func winGetCursorInfo() (flags uint32, hCursor uintptr, ok bool) {
+	ci := winCursorInfo{CbSize: uint32(unsafe.Sizeof(winCursorInfo{}))}
+	r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci)))
+	if r == 0 {
+		return 0, 0, false
+	}
+	return ci.Flags, ci.HCursor, true
+}
+
+func winCreateBlankCursor(hInst uintptr) uintptr {
+	wRaw, _, _ := procGetSystemMetrics.Call(smCXCursor)
+	hRaw, _, _ := procGetSystemMetrics.Call(smCYCursor)
+	w, h := int(int32(wRaw)), int(int32(hRaw))
+	if w <= 0 || w > 128 {
+		w = 32
+	}
+	if h <= 0 || h > 128 {
+		h = 32
+	}
+	planeSize := ((w + 7) / 8) * h
+	andPlane := make([]byte, planeSize)
+	for i := range andPlane {
+		andPlane[i] = 0xFF
+	}
+	xorPlane := make([]byte, planeSize)
+	hc, _, _ := procCreateCursor.Call(
+		hInst,
+		0, 0,
+		uintptr(w), uintptr(h),
+		uintptr(unsafe.Pointer(&andPlane[0])),
+		uintptr(unsafe.Pointer(&xorPlane[0])),
+	)
+	return hc
+}
+
+func winDestroyCursor(hCursor uintptr) {
+	if hCursor != 0 {
+		_, _, _ = procDestroyCursor.Call(hCursor)
+	}
 }
 
 func winSetCursorPos(x, y int) bool {

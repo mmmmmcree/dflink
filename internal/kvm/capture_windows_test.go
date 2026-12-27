@@ -4,6 +4,7 @@ package kvm
 
 import (
 	"math"
+	"syscall"
 	"testing"
 )
 
@@ -22,8 +23,9 @@ func newTestWinCapturer(bounds Rect, startMs int64, clipFn func() (Rect, bool)) 
 			cx, cy = x, y
 			return true
 		},
-		getPrimaryRect: func() Rect { return bounds },
-		nowMs:          func() int64 { return now },
+		getPrimaryRect:  func() Rect { return bounds },
+		setCursorHidden: func(bool, int, int) {},
+		nowMs:           func() int64 { return now },
 	}
 	c.boundsPtr.Store(&bounds)
 	c.anchorX = int32(cx)
@@ -416,5 +418,96 @@ func TestWinCapturerAsymmetricDualMonitorBottomEdgeAndWarp(t *testing.T) {
 	}
 	if !rectContainsPoint(m1, warpedX, warpedY) || warpedY != 2153 {
 		t.Fatalf("return warp landed at (%d,%d), want on M1 at y=2153", warpedX, warpedY)
+	}
+}
+
+func TestWinCapturerHidesAndRestoresCursorOnRemoteTransition(t *testing.T) {
+	m1 := Rect{X: 0, Y: 0, W: 1920, H: 1080}
+	c, _ := newTestWinCapturer(m1, 1000, func() (Rect, bool) { return m1, true })
+	var events []string
+	var curX, curY int
+	var hideCalls []struct {
+		hidden bool
+		ax, ay int
+	}
+	var setPosCalls [][2]int
+	c.getCursorPos = func() (int, int, bool) { return curX, curY, true }
+	c.setCursorPos = func(x, y int) bool {
+		curX, curY = x, y
+		setPosCalls = append(setPosCalls, [2]int{x, y})
+		events = append(events, "pos")
+		return true
+	}
+	c.setCursorHidden = func(hidden bool, ax, ay int) {
+		hideCalls = append(hideCalls, struct {
+			hidden bool
+			ax, ay int
+		}{hidden: hidden, ax: ax, ay: ay})
+		if hidden {
+			events = append(events, "hide")
+		} else {
+			events = append(events, "show")
+		}
+	}
+
+	// Entering remote hides cursor at verified primary center anchor.
+	if err := c.SetRemoteCapture(true, EdgeNone, 0.5); err != nil {
+		t.Fatalf("SetRemoteCapture(true) error: %v", err)
+	}
+	if len(hideCalls) != 1 || !hideCalls[0].hidden || hideCalls[0].ax != 960 || hideCalls[0].ay != 540 {
+		t.Fatalf("unexpected hide call on enter: %+v", hideCalls)
+	}
+
+	// Returning with EdgeRight restores cursor BEFORE warping to right edge.
+	events = nil
+	setPosCalls = nil
+	if err := c.SetRemoteCapture(false, EdgeRight, 0.5); err != nil {
+		t.Fatalf("SetRemoteCapture(false, EdgeRight) error: %v", err)
+	}
+	if len(events) < 2 || events[0] != "show" || events[1] != "pos" {
+		t.Fatalf("expected show before return warp pos, got %v", events)
+	}
+	if curX != m1.X+m1.W-1-winEdgeWarpInset {
+		t.Fatalf("expected warp to right edge x=%d, got %d", m1.X+m1.W-1-winEdgeWarpInset, curX)
+	}
+
+	// Returning with EdgeNone while stationary restores cursor and nudges to refresh WM_SETCURSOR.
+	events = nil
+	setPosCalls = nil
+	curX, curY = 960, 540
+	if err := c.SetRemoteCapture(false, EdgeNone, 0.5); err != nil {
+		t.Fatalf("SetRemoteCapture(false, EdgeNone) error: %v", err)
+	}
+	if len(events) < 3 || events[0] != "show" {
+		t.Fatalf("expected show followed by nudge pos calls, got %v", events)
+	}
+	if len(setPosCalls) != 2 || setPosCalls[0] == setPosCalls[1] || setPosCalls[1] != [2]int{960, 540} {
+		t.Fatalf("expected 1px nudge and restore to (960,540), got %v", setPosCalls)
+	}
+}
+
+func TestWinBlankCursorAndOverlayCreation(t *testing.T) {
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	blank := winCreateBlankCursor(hInst)
+	if blank == 0 {
+		t.Fatalf("winCreateBlankCursor returned 0")
+	}
+	defer winDestroyCursor(blank)
+
+	winHookCBOnce.Do(func() {
+		winMouseCB = syscall.NewCallback(winMouseHookProc)
+		winKbdCB = syscall.NewCallback(winKeyboardHookProc)
+		winRawWndCB = syscall.NewCallback(winRawInputWndProc)
+		winCursorHideCB = syscall.NewCallback(winCursorHideWndProc)
+	})
+	fgBefore, _, _ := procGetForegroundWindow.Call()
+	hwnd := createCursorHideOverlay(hInst, blank)
+	if hwnd == 0 {
+		t.Fatalf("createCursorHideOverlay returned 0")
+	}
+	defer destroyCursorHideOverlay(hwnd)
+	fgAfter, _, _ := procGetForegroundWindow.Call()
+	if fgBefore != fgAfter {
+		t.Fatalf("overlay creation changed foreground window: before=%x after=%x", fgBefore, fgAfter)
 	}
 }

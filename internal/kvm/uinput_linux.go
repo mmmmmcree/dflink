@@ -52,10 +52,11 @@ const (
 
 	inputPropButtonPad = 0x02
 
-	busVirtual         = 0x06
-	uinputNamePrefix   = "dflink-virtual-"
-	uinputKbdMouseName = "dflink-virtual-kbdmouse"
-	uinputAbsName      = "dflink-virtual-abs"
+	busVirtual          = 0x06
+	uinputNamePrefix    = "dflink-virtual-"
+	uinputKbdMouseName  = "dflink-virtual-kbdmouse"
+	uinputAbsName       = "dflink-virtual-abs"
+	uinputMasterAbsName = uinputNamePrefix + "master-abs"
 )
 
 func ioc(dir, typ, nr, size uintptr) uintptr {
@@ -190,33 +191,38 @@ func openUInputDevices() (kbdMouse *os.File, absDev *os.File, err error) {
 		return nil, nil, fmt.Errorf("UI_DEV_CREATE(kbdmouse): %w", err)
 	}
 
-	ad, err := os.OpenFile("/dev/uinput", os.O_WRONLY|syscall.O_NONBLOCK, 0)
+	ad, err := createUinputAbsDevice(uinputAbsName)
 	if err != nil {
 		_ = ioctlVal(km.Fd(), uiDevDestroy, 0)
 		_ = km.Close()
-		return nil, nil, fmt.Errorf("open /dev/uinput (abs): %w", err)
+		return nil, nil, err
+	}
+
+	// Brief settle allows udev/libinput to probe newly created devices.
+	time.Sleep(50 * time.Millisecond)
+	return km, ad, nil
+}
+
+func createUinputAbsDevice(name string) (*os.File, error) {
+	ad, err := os.OpenFile("/dev/uinput", os.O_WRONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open /dev/uinput (abs): %w", err)
 	}
 	afd := ad.Fd()
 	for _, ev := range []uintptr{evSyn, evKey, evAbs} {
 		if err := ioctlVal(afd, uiSetEvBit, ev); err != nil {
 			_ = ad.Close()
-			_ = ioctlVal(km.Fd(), uiDevDestroy, 0)
-			_ = km.Close()
-			return nil, nil, fmt.Errorf("UI_SET_EVBIT(abs %d): %w", ev, err)
+			return nil, fmt.Errorf("UI_SET_EVBIT(abs %d): %w", ev, err)
 		}
 	}
 	if err := ioctlVal(afd, uiSetKeyBit, btnLeft); err != nil {
 		_ = ad.Close()
-		_ = ioctlVal(km.Fd(), uiDevDestroy, 0)
-		_ = km.Close()
-		return nil, nil, fmt.Errorf("UI_SET_KEYBIT(abs btnLeft): %w", err)
+		return nil, fmt.Errorf("UI_SET_KEYBIT(abs btnLeft): %w", err)
 	}
 	for _, abs := range []uintptr{absX, absY} {
 		if err := ioctlVal(afd, uiSetAbsBit, abs); err != nil {
 			_ = ad.Close()
-			_ = ioctlVal(km.Fd(), uiDevDestroy, 0)
-			_ = km.Close()
-			return nil, nil, fmt.Errorf("UI_SET_ABSBIT(%d): %w", abs, err)
+			return nil, fmt.Errorf("UI_SET_ABSBIT(%d): %w", abs, err)
 		}
 		setup := uinputAbsSetup{
 			Code:    uint16(abs),
@@ -224,30 +230,54 @@ func openUInputDevices() (kbdMouse *os.File, absDev *os.File, err error) {
 		}
 		if err := ioctlPtr(afd, uiAbsSetup, unsafe.Pointer(&setup)); err != nil {
 			_ = ad.Close()
-			_ = ioctlVal(km.Fd(), uiDevDestroy, 0)
-			_ = km.Close()
-			return nil, nil, fmt.Errorf("UI_ABS_SETUP(%d): %w", abs, err)
+			return nil, fmt.Errorf("UI_ABS_SETUP(%d): %w", abs, err)
 		}
 	}
 	var absSetup uinputSetup
 	absSetup.ID = inputID{BusType: busVirtual, Vendor: 0x1D6B, Product: 0xDF02, Version: 1}
-	copy(absSetup.Name[:], uinputAbsName)
+	copy(absSetup.Name[:], name)
 	if err := ioctlPtr(afd, uiDevSetup, unsafe.Pointer(&absSetup)); err != nil {
 		_ = ad.Close()
-		_ = ioctlVal(km.Fd(), uiDevDestroy, 0)
-		_ = km.Close()
-		return nil, nil, fmt.Errorf("UI_DEV_SETUP(abs): %w", err)
+		return nil, fmt.Errorf("UI_DEV_SETUP(abs): %w", err)
 	}
 	if err := ioctlVal(afd, uiDevCreate, 0); err != nil {
 		_ = ad.Close()
-		_ = ioctlVal(km.Fd(), uiDevDestroy, 0)
-		_ = km.Close()
-		return nil, nil, fmt.Errorf("UI_DEV_CREATE(abs): %w", err)
+		return nil, fmt.Errorf("UI_DEV_CREATE(abs): %w", err)
 	}
+	return ad, nil
+}
 
-	// Brief settle allows udev/libinput to probe newly created devices.
-	time.Sleep(50 * time.Millisecond)
-	return km, ad, nil
+func linuxAbsCoordsForPoint(x, y int, b Rect) (ax, ay int32) {
+	if b.W <= 1 || b.H <= 1 {
+		return 0, 0
+	}
+	cx, cy := b.ClampPoint(x, y)
+	ax = int32(float64(cx-b.X) / float64(b.W-1) * 65535.0)
+	ay = int32(float64(cy-b.Y) / float64(b.H-1) * 65535.0)
+	if ax < 0 {
+		ax = 0
+	} else if ax > 65535 {
+		ax = 65535
+	}
+	if ay < 0 {
+		ay = 0
+	} else if ay > 65535 {
+		ay = 65535
+	}
+	return ax, ay
+}
+
+func emitLinuxAbsMove(f *os.File, ax, ay int32) error {
+	if f == nil {
+		return nil
+	}
+	if err := emitLinuxEvent(f, evAbs, absX, ax); err != nil {
+		return err
+	}
+	if err := emitLinuxEvent(f, evAbs, absY, ay); err != nil {
+		return err
+	}
+	return emitLinuxSyn(f)
 }
 
 func emitLinuxEvent(f *os.File, typ, code uint16, value int32) error {

@@ -32,11 +32,16 @@ type linuxCapturer struct {
 	kbdDevs      []*os.File
 	tpMu         sync.Mutex
 	touchpads    []*touchpadState
+	absMu        sync.Mutex
+	absDev       *os.File
 	remoteActive atomic.Bool
 	edgeMask     EdgeMaskState
 	cooldownEnd  atomic.Int64
 	vx           int
 	vy           int
+	savedX       int
+	savedY       int
+	hasSavedPos  bool
 	lCtrlDown    bool
 	rCtrlDown    bool
 	lAltDown     bool
@@ -132,6 +137,12 @@ func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) e
 	c.tpMu.Lock()
 	c.touchpads = tpStates
 	c.tpMu.Unlock()
+
+	if absDev, err := createUinputAbsDevice(uinputMasterAbsName); err == nil {
+		c.absMu.Lock()
+		c.absDev = absDev
+		c.absMu.Unlock()
+	}
 
 	go func() {
 		for {
@@ -296,12 +307,18 @@ func (c *linuxCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos flo
 	bounds := detectLinuxScreenRect(0, 0)
 	c.mu.Lock()
 	c.bounds = bounds
-	if !active {
+	if active {
+		c.savedX, c.savedY = c.vx, c.vy
+		c.hasSavedPos = true
+	} else {
 		c.cooldownEnd.Store(time.Now().UnixMilli() + 60)
 		if warpEdge != EdgeNone {
 			c.vx, c.vy = c.bounds.EdgeEntryPoint(warpEdge, normPos, 24)
+		} else if c.hasSavedPos {
+			c.vx, c.vy = c.bounds.ClampPoint(c.savedX, c.savedY)
 		}
 	}
+	tx, ty, b := c.vx, c.vy, c.bounds
 	c.mu.Unlock()
 	c.resetTouchpads(active)
 
@@ -312,6 +329,12 @@ func (c *linuxCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos flo
 			_ = ioctlVal(f.Fd(), evIocGrab, 0)
 		}
 		c.grabMu.Unlock()
+		c.absMu.Lock()
+		if c.absDev != nil {
+			ax, ay := linuxAbsCoordsForPoint(tx, ty, b)
+			_ = emitLinuxAbsMove(c.absDev, ax, ay)
+		}
+		c.absMu.Unlock()
 		return nil
 	}
 
@@ -323,6 +346,11 @@ func (c *linuxCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos flo
 		_ = ioctlVal(f.Fd(), evIocGrab, 1)
 	}
 	c.grabMu.Unlock()
+	c.absMu.Lock()
+	if c.absDev != nil {
+		_ = emitLinuxAbsMove(c.absDev, 65535, 65535)
+	}
+	c.absMu.Unlock()
 
 	if c.hasHeldLocalKeys() {
 		timer := time.NewTimer(linuxModReleaseWaitMax)
@@ -373,6 +401,13 @@ func (c *linuxCapturer) Stop() error {
 	c.tpMu.Lock()
 	c.touchpads = nil
 	c.tpMu.Unlock()
+	c.absMu.Lock()
+	if c.absDev != nil {
+		_ = ioctlVal(c.absDev.Fd(), uiDevDestroy, 0)
+		_ = c.absDev.Close()
+		c.absDev = nil
+	}
+	c.absMu.Unlock()
 	return nil
 }
 

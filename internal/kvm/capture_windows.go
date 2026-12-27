@@ -31,6 +31,7 @@ var (
 	winMouseCB        uintptr
 	winKbdCB          uintptr
 	winRawWndCB       uintptr
+	winCursorHideCB   uintptr
 )
 
 type winCapturer struct {
@@ -40,6 +41,10 @@ type winCapturer struct {
 	escapeCh              chan struct{}
 	stopCh                chan struct{}
 	threadID              uint32
+	hideHwnd              uintptr
+	blankCursor           uintptr
+	overlayX              atomic.Int32
+	overlayY              atomic.Int32
 	boundsPtr             atomic.Pointer[Rect]
 	monitorsPtr           atomic.Pointer[[]Rect]
 	monitorsUpdatedMs     atomic.Int64
@@ -80,6 +85,7 @@ type winCapturer struct {
 	clearClipCursor func()
 	getCursorPos    func() (int, int, bool)
 	setCursorPos    func(x, y int) bool
+	setCursorHidden func(hidden bool, ax, ay int)
 	getPrimaryRect  func() Rect
 	nowMs           func() int64
 
@@ -111,6 +117,7 @@ func NewCapturer() Capturer {
 		getPrimaryRect:  GetPrimaryMonitorRect,
 		nowMs:           func() int64 { return time.Now().UnixMilli() },
 	}
+	c.setCursorHidden = c.applyCursorOverlay
 	b := GetVirtualScreenRect()
 	c.boundsPtr.Store(&b)
 	mons := GetMonitorRects()
@@ -294,7 +301,24 @@ func (c *winCapturer) hookLoop(readyCh chan<- error) {
 		winMouseCB = syscall.NewCallback(winMouseHookProc)
 		winKbdCB = syscall.NewCallback(winKeyboardHookProc)
 		winRawWndCB = syscall.NewCallback(winRawInputWndProc)
+		winCursorHideCB = syscall.NewCallback(winCursorHideWndProc)
 	})
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	blankCursor := winCreateBlankCursor(hInst)
+	hideHwnd := createCursorHideOverlay(hInst, blankCursor)
+	c.mu.Lock()
+	c.blankCursor = blankCursor
+	c.hideHwnd = hideHwnd
+	c.mu.Unlock()
+	cleanupOverlay := func() {
+		c.mu.Lock()
+		c.hideHwnd = 0
+		c.blankCursor = 0
+		c.mu.Unlock()
+		destroyCursorHideOverlay(hideHwnd)
+		winDestroyCursor(blankCursor)
+	}
 
 	c.rawSpeedBits.Store(math.Float64bits(winMouseSpeedMultiplier(winGetMouseSpeed())))
 	hwnd := registerRawInputSink()
@@ -305,6 +329,7 @@ func (c *winCapturer) hookLoop(readyCh chan<- error) {
 	mHook, _, err := procSetWindowsHookExW.Call(whMouseLL, winMouseCB, 0, 0)
 	if mHook == 0 {
 		unregisterRawInputSink(hwnd)
+		cleanupOverlay()
 		c.rawInputActive.Store(false)
 		readyCh <- fmt.Errorf("SetWindowsHookExW(WH_MOUSE_LL) failed: %v", err)
 		return
@@ -313,6 +338,7 @@ func (c *winCapturer) hookLoop(readyCh chan<- error) {
 	if kHook == 0 {
 		_, _, _ = procUnhookWindowsHookEx.Call(mHook)
 		unregisterRawInputSink(hwnd)
+		cleanupOverlay()
 		c.rawInputActive.Store(false)
 		readyCh <- fmt.Errorf("SetWindowsHookExW(WH_KEYBOARD_LL) failed: %v", err)
 		return
@@ -333,7 +359,127 @@ func (c *winCapturer) hookLoop(readyCh chan<- error) {
 	_, _, _ = procUnhookWindowsHookEx.Call(mHook)
 	_, _, _ = procUnhookWindowsHookEx.Call(kHook)
 	unregisterRawInputSink(hwnd)
+	cleanupOverlay()
 	c.rawInputActive.Store(false)
+}
+
+func (c *winCapturer) blankCursorHandle() uintptr {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.blankCursor
+}
+
+func createCursorHideOverlay(hInst, blankCursor uintptr) uintptr {
+	className, err := syscall.UTF16PtrFromString("dflinkCursorHideOverlay")
+	if err != nil {
+		return 0
+	}
+	wc := winWndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(winWndClassExW{})),
+		LpfnWndProc:   winCursorHideCB,
+		HInstance:     hInst,
+		HCursor:       blankCursor,
+		LpszClassName: className,
+	}
+	// RegisterClassExW fails benignly with ERROR_CLASS_ALREADY_EXISTS on restarts; proceed to CreateWindowExW.
+	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	hwnd, _, _ := procCreateWindowExW.Call(
+		wsExTopMost|wsExToolWindow|wsExLayered|wsExNoActivate,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(className)),
+		wsPopup,
+		0, 0, 5, 5,
+		0,
+		0,
+		hInst,
+		0,
+	)
+	if hwnd == 0 {
+		return 0
+	}
+	_, _, _ = procSetLayeredWindowAttributes.Call(hwnd, 0, 1, lwaAlpha)
+	return hwnd
+}
+
+func destroyCursorHideOverlay(hwnd uintptr) {
+	if hwnd != 0 {
+		_, _, _ = procShowWindow.Call(hwnd, swHide)
+		_, _, _ = procDestroyWindow.Call(hwnd)
+	}
+}
+
+func winCursorHideWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case wmNcHitTest:
+		return htClient
+	case wmMouseActivate:
+		return maNoActivate
+	case wmSetCursor:
+		if c := activeWinCapturer.Load(); c != nil {
+			if blank := c.blankCursorHandle(); blank != 0 {
+				_, _, _ = procSetCursor.Call(blank)
+				return 1
+			}
+		}
+		return 0
+	case wmAppSetCursorOverlay:
+		if wParam != 0 {
+			c := activeWinCapturer.Load()
+			if c == nil {
+				return 0
+			}
+			ox := int(c.overlayX.Load())
+			oy := int(c.overlayY.Load())
+			b := c.ScreenBounds()
+			_, _, _ = procSetWindowPos.Call(hwnd, hwndTopMost, uintptr(ox-2), uintptr(oy-2), 5, 5, swpShowWindow|swpNoActivate)
+			nudgeX := ox - 3
+			if nudgeX < b.X {
+				nudgeX = ox + 3
+			}
+			_ = winSetCursorPos(nudgeX, oy)
+			_ = winSetCursorPos(ox, oy)
+			if blank := c.blankCursorHandle(); blank != 0 {
+				_, _, _ = procSetCursor.Call(blank)
+			}
+		} else {
+			_, _, _ = procShowWindow.Call(hwnd, swHide)
+		}
+		return 0
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
+	return r
+}
+
+func (c *winCapturer) applyCursorOverlay(hidden bool, ax, ay int) {
+	c.mu.Lock()
+	hwnd := c.hideHwnd
+	tid := c.threadID
+	c.mu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	c.overlayX.Store(int32(ax))
+	c.overlayY.Store(int32(ay))
+	var wp uintptr
+	if hidden {
+		wp = 1
+	}
+	curTid, _, _ := procGetCurrentThreadId.Call()
+	if uint32(curTid) == tid {
+		_ = winCursorHideWndProc(hwnd, wmAppSetCursorOverlay, wp, 0)
+		return
+	}
+	var res uintptr
+	_, _, _ = procSendMessageTimeoutW.Call(
+		hwnd,
+		wmAppSetCursorOverlay,
+		wp,
+		0,
+		smtoAbortIfHung,
+		150,
+		uintptr(unsafe.Pointer(&res)),
+	)
 }
 
 func registerRawInputSink() uintptr {
@@ -693,7 +839,13 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 		c.rawDirReset.Store(true)
 		c.remoteEnterGuardUntil.Store(now + winRemoteEnterGuardMs)
 		c.remoteActive.Store(true)
+		if c.setCursorHidden != nil {
+			c.setCursorHidden(true, ax, ay)
+		}
 	} else {
+		if c.setCursorHidden != nil {
+			c.setCursorHidden(false, 0, 0)
+		}
 		now := time.Now().UnixMilli()
 		if c.nowMs != nil {
 			now = c.nowMs()
@@ -730,6 +882,18 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 				} else {
 					_ = winSetCursorPos(cx, cy)
 				}
+			} else if ok {
+				nx := gx + 1
+				if nx >= b.X+b.W {
+					nx = gx - 1
+				}
+				if c.setCursorPos != nil {
+					_ = c.setCursorPos(nx, gy)
+					_ = c.setCursorPos(gx, gy)
+				} else {
+					_ = winSetCursorPos(nx, gy)
+					_ = winSetCursorPos(gx, gy)
+				}
 			}
 		}
 		c.remoteActive.Store(false)
@@ -740,6 +904,9 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 func (c *winCapturer) Stop() error {
 	if c.stopped.Swap(true) {
 		return nil
+	}
+	if c.setCursorHidden != nil {
+		c.setCursorHidden(false, 0, 0)
 	}
 	c.remoteActive.Store(false)
 	activeWinCapturer.CompareAndSwap(c, nil)
