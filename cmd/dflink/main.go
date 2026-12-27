@@ -91,12 +91,12 @@ Usage:
   dflink install [--dir PATH] [--system] [--update-shell] [--no-path] [--no-restart] [--config-dir DIR]
   dflink uninstall [--dir PATH] [--system] [--no-path]
   dflink master run [--name NAME] [--headless] [--config-dir DIR]
-  dflink master service <install|restart|uninstall|status> [--config-dir DIR]
+  dflink master service <install|restart|uninstall|status> [--system] [--user USER] [--config-dir DIR]
   dflink slave run [--name NAME] [--listen ADDR] [--config-dir DIR]
   dflink slave pair [--ttl 5m] [--config-dir DIR]
   dflink slave status [--json] [--config-dir DIR]
   dflink slave trust --id ID --fp FP --pubkey B64 [--name NAME] [--config-dir DIR]
-  dflink slave service <install|restart|uninstall|status> [--config-dir DIR]
+  dflink slave service <install|restart|uninstall|status> [--system] [--user USER] [--config-dir DIR]
 
 Master CLI commands (talk to running master daemon):
   dflink pair <token> [--addr IP[:PORT]] [--position right|left|up|down|x,y] [--name NAME] [--swap-cmd-ctrl] [--keymap SPEC] [--mouse-scale N] [--scroll-scale N] [--invert-scroll]

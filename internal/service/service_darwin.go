@@ -9,7 +9,14 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"dflink/internal/config"
 )
+
+// ResolveConfigDir returns the resolved configuration directory on macOS.
+func ResolveConfigDir(explicitDir string, _ bool, _ string) (string, error) {
+	return config.DefaultConfigDir(explicitDir)
+}
 
 func label(role string) string {
 	return "com.dflink." + role

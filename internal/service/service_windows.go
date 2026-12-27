@@ -9,7 +9,14 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"dflink/internal/config"
 )
+
+// ResolveConfigDir returns the resolved configuration directory on Windows.
+func ResolveConfigDir(explicitDir string, _ bool, _ string) (string, error) {
+	return config.DefaultConfigDir(explicitDir)
+}
 
 func taskName(role string) string {
 	return "dflink-" + role

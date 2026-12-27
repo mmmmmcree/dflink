@@ -63,6 +63,11 @@ dflink pair <token> --position right
   sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
   sudo usermod -aG input $USER
   ```
+  如果需要在**退出登录、锁屏以及开机后的登录界面（GDM）**继续控制 Linux Slave，请安装为系统级 systemd 服务（会自动写入 `uinput` 开机加载与 udev 规则、以当前用户 + `SupplementaryGroups=input` 运行、复用原有 `~/.config/dflink` 配对信息，并自动停用旧的用户级服务）：
+  ```bash
+  sudo dflink slave service install --system
+  ```
+  默认用户级服务也已改为 `WantedBy=default.target`（不再绑定 `graphical-session.target`），配合 `sudo loginctl enable-linger $USER` 可在退出登录后保活；需要登录前/登录界面直接可控请使用 `--system`。剪贴板同步会在每次操作时动态探测当前活跃的 Wayland/X11 会话，在登录界面自动跳过、重新登录后自动恢复。
 - **macOS**：在 *系统设置 → 隐私与安全性* 中为 `dflink` 授权**辅助功能**与**输入监控**。
 
 ## 常用命令
@@ -79,8 +84,8 @@ dflink layout set <peer> <x,y>                 # 如 -1,0 | 1,0 | 0,1 | 0,-1 | 2
 dflink layout set <peer> --mouse-scale 1.2     # 微调灵敏度倍率（0=自动）
 dflink layout set <peer> --scroll-scale 1.5 --invert-scroll=true --swap-cmd-ctrl=true
 dflink update [--check]                        # 自动更新、校验 SHA-256 并重启已安装服务
-dflink master service <install|restart|uninstall|status>
-dflink slave service <install|restart|uninstall|status>
+dflink master service <install|restart|uninstall|status> [--system] [--user USER]
+dflink slave service <install|restart|uninstall|status> [--system] [--user USER]
 dflink slave status
 dflink version
 dflink uninstall

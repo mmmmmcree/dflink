@@ -202,10 +202,20 @@ func cmdService(role string, args []string) error {
 	action := args[0]
 	fs := flag.NewFlagSet(role+" service "+action, flag.ContinueOnError)
 	cfgDirFlag := fs.String("config-dir", "", "config directory")
+	systemFlag := fs.Bool("system", false, "linux: install system-level systemd service (pre-login / logout-safe)")
+	userFlag := fs.String("user", "", "linux --system: account to run daemon as (default SUDO_USER or current)")
 	if _, err := parseFlagsWithPositionals(fs, args[1:]); err != nil {
 		return err
 	}
-	dir, err := config.DefaultConfigDir(*cfgDirFlag)
+	if action == "install" {
+		if *systemFlag && runtime.GOOS != "linux" {
+			return fmt.Errorf("--system is only supported on Linux")
+		}
+		if *userFlag != "" && runtime.GOOS != "linux" {
+			return fmt.Errorf("--user is only supported on Linux")
+		}
+	}
+	dir, err := service.ResolveConfigDir(*cfgDirFlag, *systemFlag, *userFlag)
 	if err != nil {
 		return err
 	}
@@ -223,6 +233,8 @@ func cmdService(role string, args []string) error {
 			Role:       role,
 			BinaryPath: exe,
 			ConfigDir:  dir,
+			System:     *systemFlag,
+			User:       *userFlag,
 		}
 		if role == "slave" {
 			scfg, err := config.LoadSlaveConfig(dir)

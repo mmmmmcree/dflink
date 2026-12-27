@@ -16,6 +16,8 @@ type Options struct {
 	ConfigDir     string
 	ControlPort   int
 	DiscoveryPort int
+	System        bool   // Linux: install /etc/systemd/system unit (pre-login / logout-safe)
+	User          string // Linux --system: account to run daemon as
 }
 
 func validateRole(role string) (string, error) {

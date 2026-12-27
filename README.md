@@ -63,6 +63,11 @@ dflink pair <token> --position right
   sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
   sudo usermod -aG input $USER
   ```
+  To keep Linux Slave connected across logout and controllable on the login screen (GDM) before sign-in, install it as a system-level systemd service instead (automatically writes `uinput` boot/udev rules, runs as your user with `SupplementaryGroups=input`, reuses `~/.config/dflink`, and disables any old user-level unit):
+  ```bash
+  sudo dflink slave service install --system
+  ```
+  Default user-level units now use `WantedBy=default.target` (no longer tied to `graphical-session.target`), so `sudo loginctl enable-linger $USER` also keeps them alive after logout (use `--system` if you need pre-login / GDM control without waiting for session login). Clipboard sync dynamically detects live Wayland/X11 sessions and skips gracefully at the login screen.
 - **macOS**: Grant **Accessibility** and **Input Monitoring** to `dflink` in *System Settings → Privacy & Security*.
 
 ## Common Commands
@@ -79,8 +84,8 @@ dflink layout set <peer> <x,y>                 # e.g. -1,0 | 1,0 | 0,1 | 0,-1 | 
 dflink layout set <peer> --mouse-scale 1.2     # fine-tune speed (0 = auto)
 dflink layout set <peer> --scroll-scale 1.5 --invert-scroll=true --swap-cmd-ctrl=true
 dflink update [--check]                        # update binary, verify SHA-256, restart services
-dflink master service <install|restart|uninstall|status>
-dflink slave service <install|restart|uninstall|status>
+dflink master service <install|restart|uninstall|status> [--system] [--user USER]
+dflink slave service <install|restart|uninstall|status> [--system] [--user USER]
 dflink slave status
 dflink version
 dflink uninstall

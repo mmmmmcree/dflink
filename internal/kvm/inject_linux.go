@@ -60,6 +60,10 @@ func (in *linuxInjector) CoordScale() float64 {
 	return detectLinuxCoordScale()
 }
 
+func (in *linuxInjector) IsSystem() bool {
+	return os.Getenv("DFLINK_SYSTEM_SERVICE") == "1" || os.Geteuid() == 0
+}
+
 func (in *linuxInjector) LastInputError() string {
 	in.mu.Lock()
 	defer in.mu.Unlock()
