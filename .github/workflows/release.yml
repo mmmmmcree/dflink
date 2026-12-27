@@ -19,6 +19,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch' }}
+
 jobs:
   verify:
     name: Verify (gofmt, vet, race tests)
@@ -27,10 +31,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.24.x'
           cache: false
@@ -52,6 +56,13 @@ jobs:
       - name: Run race tests
         run: go test -race -count=1 -timeout 120s ./...
 
+      - name: Check Darwin cross-compilation (CGO=0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./...
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build ./...
+
   build-core:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -69,10 +80,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.24.x'
           cache: false
@@ -100,7 +111,7 @@ jobs:
 
       - name: Upload build artifacts
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dflink-${{ matrix.name }}
           path: dist/*
@@ -108,15 +119,15 @@ jobs:
 
   build-macos:
     name: Build (macos)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 20
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.24.x'
           cache: false
@@ -125,7 +136,7 @@ jobs:
         run: go vet ./...
 
       - name: Run core tests on macOS
-        run: go test -count=1 -timeout 180s ./cmd/... ./internal/config ./internal/crypto ./internal/filexfer ./internal/ipc ./internal/kvm ./internal/proto ./internal/selfinstall ./internal/selfupdate ./internal/service ./internal/tunnel
+        run: go test -count=1 -timeout 180s ./cmd/... ./internal/config ./internal/crypto ./internal/filexfer ./internal/ipc ./internal/kvm ./internal/proto ./internal/selfinstall ./internal/selfupdate ./internal/service ./internal/slave ./internal/tunnel
 
       - name: Build macOS release binaries
         shell: bash
@@ -152,37 +163,98 @@ jobs:
 
       - name: Upload macOS build artifacts
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dflink-macos
           path: dist/*
           if-no-files-found: error
 
+  build-macos-fallback:
+    name: Build (macos fallback)
+    needs: [build-macos]
+    if: always() && needs.build-macos.result == 'cancelled'
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run core tests on macOS
+        run: go test -count=1 -timeout 180s ./cmd/... ./internal/config ./internal/crypto ./internal/filexfer ./internal/ipc ./internal/kvm ./internal/proto ./internal/selfinstall ./internal/selfupdate ./internal/service ./internal/slave ./internal/tunnel
+
+      - name: Build macOS release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.tag || '' }}" ]; then
+            VER="${{ inputs.tag }}"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="dev-${GITHUB_SHA::7}"
+          fi
+          go run ./scripts/build.go -target darwin/arm64 -out dist -version "$VER"
+          go run ./scripts/build.go -target darwin/amd64 -out dist -version "$VER"
+
+      - name: Assert macOS binary architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          lipo -archs dist/dflink-darwin-arm64 | grep -qx arm64
+          lipo -archs dist/dflink-darwin-amd64 | grep -qx x86_64
+          file dist/*
+          ls -lh dist/
+
+      - name: Upload macOS build artifacts (fallback)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dflink-macos-fallback
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [verify, build-core, build-macos]
+    needs: [verify, build-core, build-macos, build-macos-fallback]
     if: always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) && needs.verify.result == 'success' && needs.build-core.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dflink-windows
           path: release-assets
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dflink-linux
           path: release-assets
 
-      - name: Download macOS artifacts (if built)
+      - name: Download macOS artifacts (primary)
         if: needs.build-macos.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dflink-macos
+          path: release-assets
+
+      - name: Download macOS artifacts (fallback)
+        if: needs.build-macos.result != 'success' && needs.build-macos-fallback.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: dflink-macos-fallback
           path: release-assets
 
       - name: Merge SHA256SUMS.txt and publish GitHub Release
@@ -190,7 +262,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
           REPO: ${{ github.repository }}
+          MACOS_OK: ${{ needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success' }}
           MACOS_RESULT: ${{ needs.build-macos.result }}
+          MACOS_FALLBACK_RESULT: ${{ needs.build-macos-fallback.result }}
         shell: bash
         run: |
           set -euo pipefail
@@ -242,10 +316,10 @@ jobs:
             upload_with_retry gh release create "$TAG" * --title "$TAG" --generate-notes --repo "$REPO"
           fi
 
-          if [ "$MACOS_RESULT" != "success" ]; then
+          if [ "$MACOS_OK" != "true" ]; then
             {
               echo "### Partial release published for \`$TAG\`"
-              echo "Windows and Linux binaries were published, but \`build-macos\` ended with result \`$MACOS_RESULT\`."
-              echo "Re-run the failed \`build-macos\` job (or dispatch with \`tag: $TAG\`) to backfill macOS assets; existing checksums will be merged safely."
+              echo "Windows and Linux binaries were published, but macOS builds did not succeed (\`build-macos\`: \`$MACOS_RESULT\`, \`build-macos-fallback\`: \`$MACOS_FALLBACK_RESULT\`)."
+              echo "Re-run the failed macOS job (or dispatch with \`tag: $TAG\`) to backfill macOS assets; existing checksums will be merged safely."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
