@@ -1792,3 +1792,121 @@ func TestActivePeerBecomingUnreadySnapsFocusLocal(t *testing.T) {
 		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local" && !kvm.HasLeaveEdge(mCap.EdgeMask(), kvm.EdgeLeft)
 	}, "focus snapped back to local and EdgeLeft cleared when peer became unready")
 }
+
+func TestMultiMasterTwoDMesh(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveWin, injWin, _ := newTestSlave(t, t.TempDir())
+	if err := slaveWin.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer slaveWin.Close()
+
+	slaveMac, injMac, _ := newTestSlave(t, t.TempDir())
+	if err := slaveMac.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer slaveMac.Close()
+
+	masterWin, capWin, _ := newTestMaster(t, t.TempDir(), slaveMac.DiscoveryAddr())
+	if err := masterWin.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer masterWin.Close()
+
+	masterUbuntu, capUbuntu, _ := newTestMaster(t, t.TempDir(), slaveWin.DiscoveryAddr())
+	if err := masterUbuntu.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer masterUbuntu.Close()
+
+	// masterWin pairs with slaveMac at down (0,-1).
+	p1 := slaveMac.StartPairingWindow(2 * time.Minute)
+	if _, err := masterWin.Pair(ctx, p1.Token, slaveMac.ControlAddr(), "down", "slave-mac", false); err != nil {
+		t.Fatalf("masterWin pair slaveMac failed: %v", err)
+	}
+
+	// masterUbuntu pairs with slaveWin at right (1,0) and slaveMac at 1,-1.
+	p2 := slaveWin.StartPairingWindow(2 * time.Minute)
+	if _, err := masterUbuntu.Pair(ctx, p2.Token, slaveWin.ControlAddr(), "right", "slave-win", false); err != nil {
+		t.Fatalf("masterUbuntu pair slaveWin failed: %v", err)
+	}
+	p3 := slaveMac.StartPairingWindow(2 * time.Minute)
+	if _, err := masterUbuntu.Pair(ctx, p3.Token, slaveMac.ControlAddr(), "1,-1", "slave-mac", false); err != nil {
+		t.Fatalf("masterUbuntu pair slaveMac failed: %v", err)
+	}
+
+	// Confirm both masters stay concurrently connected on slaveMac without kicking each other.
+	waitForCondition(t, 2*time.Second, func() bool {
+		return len(slaveMac.Status().ConnectedMasters) == 2
+	}, "slaveMac has 2 connected masters")
+	time.Sleep(250 * time.Millisecond)
+	if got := len(slaveMac.Status().ConnectedMasters); got != 2 {
+		t.Fatalf("expected 2 connected masters after dwell, got %d", got)
+	}
+	for _, st := range masterWin.Status().Peers {
+		if st.State != "connected" {
+			t.Fatalf("expected masterWin peer connected, got %+v", st)
+		}
+	}
+	for _, st := range masterUbuntu.Status().Peers {
+		if st.State != "connected" {
+			t.Fatalf("expected masterUbuntu peer connected, got %+v", st)
+		}
+	}
+
+	// masterUbuntu slides EdgeRight -> slaveWin (1,0) -> Leave(EdgeDown) -> slaveMac (1,-1).
+	capUbuntu.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeRight, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return capUbuntu.IsRemoteActive() && masterUbuntu.Status().ActiveFocus == "slave-win"
+	}, "ubuntu focus on slave-win")
+
+	injWin.TriggerLeave(kvm.EdgeDown, 0.5)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return capUbuntu.IsRemoteActive() && masterUbuntu.Status().ActiveFocus == "slave-mac"
+	}, "ubuntu hops from slave-win down to slave-mac")
+
+	capUbuntu.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyD, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool {
+		for _, ev := range injMac.Events() {
+			if ev.Type == kvm.InputKey && ev.Code == kvm.KeyD && ev.Down {
+				return true
+			}
+		}
+		return false
+	}, "ubuntu injects KeyD on slave-mac")
+
+	// slaveMac Leave(EdgeUp) -> hops back to slaveWin (1,0) -> Leave(EdgeLeft) -> returns to ubuntu local.
+	injMac.TriggerLeave(kvm.EdgeUp, 0.5)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return capUbuntu.IsRemoteActive() && masterUbuntu.Status().ActiveFocus == "slave-win"
+	}, "ubuntu hops back up to slave-win")
+
+	injWin.TriggerLeave(kvm.EdgeLeft, 0.5)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !capUbuntu.IsRemoteActive() && masterUbuntu.Status().ActiveFocus == "local"
+	}, "ubuntu returns to local from slave-win")
+
+	// masterWin slides EdgeDown -> slaveMac (0,-1) -> injects KeyE -> Leave(EdgeUp) -> returns local.
+	injMac.ClearEvents()
+	capWin.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeDown, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return capWin.IsRemoteActive() && masterWin.Status().ActiveFocus == "slave-mac"
+	}, "win focus on slave-mac")
+
+	capWin.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyE, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool {
+		for _, ev := range injMac.Events() {
+			if ev.Type == kvm.InputKey && ev.Code == kvm.KeyE && ev.Down {
+				return true
+			}
+		}
+		return false
+	}, "win injects KeyE on slave-mac")
+
+	injMac.TriggerLeave(kvm.EdgeUp, 0.5)
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !capWin.IsRemoteActive() && masterWin.Status().ActiveFocus == "local"
+	}, "win returns to local from slave-mac")
+}

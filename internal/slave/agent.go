@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,8 @@ type StatusSnapshot struct {
 	ClipStatus       string                 `json:"clip_status,omitempty"`
 	MasterConnected  bool                   `json:"master_connected"`
 	ConnectedMaster  string                 `json:"connected_master,omitempty"`
+	ConnectedMasters []string               `json:"connected_masters,omitempty"`
+	FocusedMaster    string                 `json:"focused_master,omitempty"`
 	RemoteControlled bool                   `json:"remote_controlled,omitempty"`
 	PairingActive    bool                   `json:"pairing_active"`
 	PairingExpires   string                 `json:"pairing_expires,omitempty"`
@@ -80,6 +83,16 @@ type StatusSnapshot struct {
 type PairStartResponse struct {
 	Token   string `json:"token"`
 	Expires string `json:"expires"`
+}
+
+type masterSession struct {
+	masterID      string
+	name          string
+	sess          *tunnel.Session
+	caps          []string
+	lastSentText  string
+	lastSentSig   string
+	lastSentPaths []string
 }
 
 // Agent runs the standalone headless Slave background service.
@@ -94,10 +107,11 @@ type Agent struct {
 	pairToken        string
 	pairExpiry       time.Time
 	pairFailures     int
-	activeSess       *tunnel.Session
-	activeMasterID   string
-	activeEnterSeq   uint64
-	masterCaps       []string
+	sessions         map[string]*masterSession // keyed by master NodeID
+	focusedSess      *tunnel.Session           // master currently holding remote focus
+	focusedMasterID  string
+	focusedEnterSeq  uint64
+	focusedSessPtr   atomic.Pointer[tunnel.Session] // wait-free fast path for OnInput / OnInputConfig
 	remoteControlled bool
 	inputReady       bool
 	inputErr         string
@@ -162,6 +176,7 @@ func New(opts Options) (*Agent, error) {
 		logger:      logger,
 		id:          id,
 		cfg:         cfg,
+		sessions:    make(map[string]*masterSession),
 		injector:    inj,
 		clipboard:   clip,
 		preAuthSem:  make(chan struct{}, maxPreAuthConns),
@@ -340,8 +355,18 @@ func (a *Agent) Close() {
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
 		a.closed = true
-		sess := a.activeSess
-		a.activeSess = nil
+		var toClose []*tunnel.Session
+		for _, ms := range a.sessions {
+			if ms != nil && ms.sess != nil {
+				toClose = append(toClose, ms.sess)
+			}
+		}
+		a.sessions = make(map[string]*masterSession)
+		a.focusedSess = nil
+		a.focusedMasterID = ""
+		a.focusedEnterSeq = 0
+		a.remoteControlled = false
+		a.focusedSessPtr.Store(nil)
 		a.mu.Unlock()
 		close(a.closedCh)
 
@@ -354,7 +379,7 @@ func (a *Agent) Close() {
 		if a.ipcSrv != nil {
 			_ = a.ipcSrv.Close()
 		}
-		if sess != nil {
+		for _, sess := range toClose {
 			sess.Close(errors.New("slave shutting down"))
 		}
 		if a.inputQ != nil {
@@ -403,6 +428,21 @@ func (a *Agent) Status() StatusSnapshot {
 	if pairActive {
 		pairExp = a.pairExpiry.Format(time.RFC3339)
 	}
+	var connected []string
+	for id, ms := range a.sessions {
+		if ms != nil && ms.sess != nil && !ms.sess.IsClosed() {
+			connected = append(connected, id)
+		}
+	}
+	sort.Strings(connected)
+	focusedMaster := ""
+	if a.remoteControlled {
+		focusedMaster = a.focusedMasterID
+	}
+	connectedMaster := focusedMaster
+	if connectedMaster == "" && len(connected) > 0 {
+		connectedMaster = connected[0]
+	}
 	return StatusSnapshot{
 		NodeID:           a.id.NodeID,
 		Name:             a.cfg.Name,
@@ -420,8 +460,10 @@ func (a *Agent) Status() StatusSnapshot {
 		System:           sys,
 		InputError:       inputErr,
 		ClipStatus:       a.clipNote,
-		MasterConnected:  a.activeSess != nil && !a.activeSess.IsClosed(),
-		ConnectedMaster:  a.activeMasterID,
+		MasterConnected:  len(connected) > 0,
+		ConnectedMaster:  connectedMaster,
+		ConnectedMasters: connected,
+		FocusedMaster:    focusedMaster,
 		RemoteControlled: a.remoteControlled,
 		PairingActive:    pairActive,
 		PairingExpires:   pairExp,
@@ -531,14 +573,22 @@ func (a *Agent) notifyLocalMasterRelease() {
 // so a co-located Master can safely switch focus outward without mutual deadlock.
 func (a *Agent) YieldRemoteFocus() bool {
 	a.mu.Lock()
-	if !a.remoteControlled || a.activeSess == nil || a.activeSess.IsClosed() {
+	if !a.remoteControlled || a.focusedSess == nil || a.focusedSess.IsClosed() {
 		a.remoteControlled = false
+		a.focusedSess = nil
+		a.focusedMasterID = ""
+		a.focusedEnterSeq = 0
+		a.focusedSessPtr.Store(nil)
 		a.mu.Unlock()
 		return false
 	}
 	a.remoteControlled = false
-	sess := a.activeSess
-	seq := a.activeEnterSeq
+	sess := a.focusedSess
+	seq := a.focusedEnterSeq
+	a.focusedSess = nil
+	a.focusedMasterID = ""
+	a.focusedEnterSeq = 0
+	a.focusedSessPtr.Store(nil)
 	a.mu.Unlock()
 
 	if a.inputQ != nil {
@@ -562,15 +612,30 @@ func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 	// rapid re-enter cannot make the leave goroutine send the new session's seq.
 	a.mu.Lock()
 	a.remoteControlled = false
-	sess := a.activeSess
-	seq := a.activeEnterSeq
+	sess := a.focusedSess
+	ms := a.sessions[a.focusedMasterID]
+	seq := a.focusedEnterSeq
+	// Single-master compatibility: if a leave fires before OnEnter is processed
+	// (or right after ReleaseAll) and only one master is connected, deliver it
+	// with Seq=0 so focus cannot remain trapped.
+	if sess == nil && len(a.sessions) == 1 {
+		for _, only := range a.sessions {
+			ms = only
+			sess = only.sess
+			seq = 0
+		}
+	}
+	a.focusedSess = nil
+	a.focusedMasterID = ""
+	a.focusedEnterSeq = 0
+	a.focusedSessPtr.Store(nil)
 	clipSync := a.cfg.ClipboardSync
 	a.mu.Unlock()
 
 	if a.inputQ != nil {
 		a.inputQ.EnqueueReleaseAll()
 	}
-	go func(s *tunnel.Session, leaveSeq uint64, doClip bool) {
+	go func(s *tunnel.Session, target *masterSession, leaveSeq uint64, doClip bool) {
 		defer a.leaveInFlight.Store(false)
 		if s == nil || s.IsClosed() {
 			if a.inputQ == nil {
@@ -584,13 +649,13 @@ func (a *Agent) onLocalLeave(edge kvm.Edge, normPos float64) {
 			_ = a.injector.ReleaseAll()
 		}
 
-		if doClip && a.clipSyncInFlight.CompareAndSwap(false, true) {
-			go func(cur *tunnel.Session) {
+		if doClip && target != nil && a.clipSyncInFlight.CompareAndSwap(false, true) {
+			go func(cur *masterSession) {
 				defer a.clipSyncInFlight.Store(false)
 				a.syncClipboardToMaster(cur)
-			}(s)
+			}(target)
 		}
-	}(sess, seq, clipSync)
+	}(sess, ms, seq, clipSync)
 }
 
 func (a *Agent) setClipNote(note string) {
@@ -611,13 +676,17 @@ func (a *Agent) enqueueClipboardWriteText(text string) {
 	})
 }
 
-func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
+func (a *Agent) syncClipboardToMaster(ms *masterSession) {
+	if ms == nil || ms.sess == nil || ms.sess.IsClosed() {
+		return
+	}
+	sess := ms.sess
 	a.mu.Lock()
-	masterID := a.activeMasterID
-	caps := append([]string(nil), a.masterCaps...)
-	lastPaths := append([]string(nil), a.lastClipPaths...)
-	lastSig := a.lastClipSig
-	lastText := a.lastClipText
+	masterID := ms.masterID
+	caps := append([]string(nil), ms.caps...)
+	lastPaths := append([]string(nil), ms.lastSentPaths...)
+	lastSig := ms.lastSentSig
+	lastText := ms.lastSentText
 	maxBytes := a.cfg.EffectiveClipFileMaxBytes()
 	maxFiles := a.cfg.EffectiveClipFileMaxFiles()
 	a.mu.Unlock()
@@ -646,12 +715,15 @@ func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 			}
 			tid := a.clipOffers.Create(masterID, files, plan)
 			a.mu.Lock()
+			ms.lastSentSig = plan.Signature
+			ms.lastSentPaths = append([]string(nil), files...)
+			ms.lastSentText = ""
 			a.lastClipSig = plan.Signature
 			a.lastClipPaths = append([]string(nil), files...)
 			a.lastClipText = ""
 			a.clipNote = ""
 			a.mu.Unlock()
-			a.logger.Printf("offering %d clipboard file(s) (%d bytes) to master", plan.FileCount, plan.TotalBytes)
+			a.logger.Printf("offering %d clipboard file(s) (%d bytes) to master %q", plan.FileCount, plan.TotalBytes, ms.name)
 			_ = sess.SendClipFilesOffer(proto.ClipFilesOfferMsg{
 				TransferID: tid,
 				Signature:  plan.Signature,
@@ -678,12 +750,15 @@ func (a *Agent) syncClipboardToMaster(sess *tunnel.Session) {
 			return
 		}
 		a.mu.Lock()
+		ms.lastSentPaths = nil
+		ms.lastSentSig = ""
+		ms.lastSentText = text
 		a.lastClipPaths = nil
 		a.lastClipSig = ""
 		a.lastClipText = text
 		a.clipNote = ""
 		a.mu.Unlock()
-		a.logger.Printf("synced clipboard text (%d bytes) to master", len(text))
+		a.logger.Printf("synced clipboard text (%d bytes) to master %q", len(text), ms.name)
 	}
 }
 
@@ -844,6 +919,11 @@ func (a *Agent) handleFileTransfer(ctx context.Context, tc *tls.Conn, masterNode
 			a.lastClipSig = req.Signature
 			a.lastClipPaths = append([]string(nil), res.StagedTopPaths...)
 			a.lastClipText = ""
+			if ms := a.sessions[trusted.NodeID]; ms != nil {
+				ms.lastSentSig = req.Signature
+				ms.lastSentPaths = append([]string(nil), res.StagedTopPaths...)
+				ms.lastSentText = ""
+			}
 			a.clipNote = ""
 			a.mu.Unlock()
 		}
@@ -1040,8 +1120,33 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 
 	_ = tc.SetDeadline(time.Time{})
 
+	a.mu.Lock()
+	otherFocused := a.remoteControlled && a.focusedSess != nil && a.focusedMasterID != trusted.NodeID
+	var preemptSess *tunnel.Session
+	var preemptSeq uint64
+	var preemptMasterID string
+	if hello.HardReset && otherFocused {
+		preemptSess = a.focusedSess
+		preemptSeq = a.focusedEnterSeq
+		preemptMasterID = a.focusedMasterID
+		a.focusedSess = nil
+		a.focusedMasterID = ""
+		a.focusedEnterSeq = 0
+		a.remoteControlled = false
+		a.focusedSessPtr.Store(nil)
+	}
+	a.mu.Unlock()
+
 	var resetErr error
 	if hello.HardReset {
+		if preemptSess != nil {
+			a.logger.Printf("preempting master %s (seq=%d) due to hard reset from %q", preemptMasterID, preemptSeq, trusted.Name)
+			go func(s *tunnel.Session, seq uint64) {
+				if s != nil && !s.IsClosed() {
+					_ = s.SendLeave(proto.LeaveMsg{Edge: "", Pos: 0.5, Seq: seq})
+				}
+			}(preemptSess, preemptSeq)
+		}
 		a.resetMu.Lock()
 		if a.inputQ != nil {
 			resetErr = a.inputQ.EnqueueReset(ctx)
@@ -1058,7 +1163,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			a.inputErr = ""
 		}
 		a.mu.Unlock()
-	} else {
+	} else if !otherFocused {
 		if a.inputQ != nil {
 			a.inputQ.EnqueueReleaseAll()
 		} else {
@@ -1111,15 +1216,40 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			// Release any co-located Master focus BEFORE marking remoteControlled=true
 			// so observers never see RemoteControlled while a previous /v1/focus local IPC is still in flight.
 			a.notifyLocalMasterRelease()
+			var prevSess *tunnel.Session
+			var prevSeq uint64
+			var prevMasterID string
 			a.mu.Lock()
-			if a.activeSess != sess {
+			if cur := a.sessions[trusted.NodeID]; cur == nil || cur.sess != sess {
 				a.mu.Unlock()
 				return
 			}
-			a.activeEnterSeq = msg.Seq
+			if a.remoteControlled && a.focusedSess != nil && a.focusedSess != sess {
+				prevSess = a.focusedSess
+				prevSeq = a.focusedEnterSeq
+				prevMasterID = a.focusedMasterID
+			}
+			a.focusedSess = sess
+			a.focusedMasterID = trusted.NodeID
+			a.focusedEnterSeq = msg.Seq
 			a.remoteControlled = true
+			a.focusedSessPtr.Store(sess)
 			a.mu.Unlock()
-			a.logger.Printf("enter edge=%s pos=%.2f leave=%v", msg.Edge, msg.Pos, msg.LeaveEdges)
+			if prevSess != nil {
+				a.logger.Printf("focus preempted from master %s (seq=%d) -> %q (%s)", prevMasterID, prevSeq, trusted.Name, trusted.NodeID)
+				if a.inputQ != nil {
+					a.inputQ.ClearMoves()
+					a.inputQ.EnqueueReleaseAll()
+				} else {
+					_ = a.injector.ReleaseAll()
+				}
+				go func(s *tunnel.Session, seq uint64) {
+					if s != nil && !s.IsClosed() {
+						_ = s.SendLeave(proto.LeaveMsg{Edge: "", Pos: 0.5, Seq: seq})
+					}
+				}(prevSess, prevSeq)
+			}
+			a.logger.Printf("enter master=%q edge=%s pos=%.2f leave=%v", trusted.Name, msg.Edge, msg.Pos, msg.LeaveEdges)
 			leaveEdges := parseLeaveEdges(msg.LeaveEdges, msg.ReturnEdge)
 			p := kvm.EnterParams{
 				EntryEdge:    kvm.ParseEdge(msg.Edge),
@@ -1139,6 +1269,9 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			}
 		},
 		OnInputConfig: func(msg proto.InputConfigMsg) {
+			if a.focusedSessPtr.Load() != sess {
+				return
+			}
 			leaveEdges := parseLeaveEdges(msg.LeaveEdges, "")
 			cfg := kvm.InjectorConfig{
 				LeaveEdges:   leaveEdges,
@@ -1156,6 +1289,9 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			}
 		},
 		OnInput: func(ev kvm.InputEvent) {
+			if a.focusedSessPtr.Load() != sess {
+				return
+			}
 			if a.inputQ != nil {
 				a.inputQ.EnqueueInput(ev)
 			} else {
@@ -1164,9 +1300,17 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		},
 		OnReleaseAll: func() {
 			a.mu.Lock()
+			if a.focusedSess != sess {
+				a.mu.Unlock()
+				return
+			}
 			wasRemote := a.remoteControlled
+			ms := a.sessions[trusted.NodeID]
 			a.remoteControlled = false
-			curSess := a.activeSess
+			a.focusedSess = nil
+			a.focusedMasterID = ""
+			a.focusedEnterSeq = 0
+			a.focusedSessPtr.Store(nil)
 			a.mu.Unlock()
 			if a.inputQ != nil {
 				a.inputQ.EnqueueReleaseAll()
@@ -1174,11 +1318,11 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 				_ = a.injector.ReleaseAll()
 			}
 			// Sync Slave clipboard when returning to Master via hotkey or `dflink focus local`.
-			if wasRemote && clipSync && curSess != nil && !curSess.IsClosed() && a.clipSyncInFlight.CompareAndSwap(false, true) {
-				go func(s *tunnel.Session) {
+			if wasRemote && clipSync && ms != nil && !sess.IsClosed() && a.clipSyncInFlight.CompareAndSwap(false, true) {
+				go func(target *masterSession) {
 					defer a.clipSyncInFlight.Store(false)
-					a.syncClipboardToMaster(s)
-				}(curSess)
+					a.syncClipboardToMaster(target)
+				}(ms)
 			}
 		},
 		OnClipboard: func(text string) {
@@ -1186,6 +1330,15 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 				return
 			}
 			a.mu.Lock()
+			if a.remoteControlled && a.focusedSess != nil && a.focusedSess != sess {
+				a.mu.Unlock()
+				return
+			}
+			if cur := a.sessions[trusted.NodeID]; cur != nil && cur.sess == sess {
+				cur.lastSentSig = ""
+				cur.lastSentPaths = nil
+				cur.lastSentText = text
+			}
 			if text == a.lastClipText && len(a.lastClipPaths) == 0 {
 				a.mu.Unlock()
 				return
@@ -1199,7 +1352,30 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 			a.enqueueClipboardWriteText(text)
 		},
 		OnCmdReset: func(msg proto.CmdResetMsg) proto.CmdResultMsg {
-			a.logger.Printf("received CMD_RESET (hard=%v)", msg.Hard)
+			a.logger.Printf("received CMD_RESET (hard=%v) from master %q", msg.Hard, trusted.Name)
+			var prevSess *tunnel.Session
+			var prevSeq uint64
+			var prevMasterID string
+			a.mu.Lock()
+			if a.focusedSess != nil && a.focusedSess != sess {
+				prevSess = a.focusedSess
+				prevSeq = a.focusedEnterSeq
+				prevMasterID = a.focusedMasterID
+				a.focusedSess = nil
+				a.focusedMasterID = ""
+				a.focusedEnterSeq = 0
+				a.remoteControlled = false
+				a.focusedSessPtr.Store(nil)
+			}
+			a.mu.Unlock()
+			if prevSess != nil {
+				a.logger.Printf("preempting master %s (seq=%d) due to CMD_RESET from %q", prevMasterID, prevSeq, trusted.Name)
+				go func(s *tunnel.Session, seq uint64) {
+					if s != nil && !s.IsClosed() {
+						_ = s.SendLeave(proto.LeaveMsg{Edge: "", Pos: 0.5, Seq: seq})
+					}
+				}(prevSess, prevSeq)
+			}
 			a.resetMu.Lock()
 			var err error
 			if a.inputQ != nil {
@@ -1225,26 +1401,45 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		},
 	})
 
-	// Atomically swap active session while verifying agent hasn't shut down.
+	// Atomically register session keyed by master NodeID (only replacing a reconnect from the SAME master).
+	ms := &masterSession{
+		masterID: trusted.NodeID,
+		name:     trusted.Name,
+		sess:     sess,
+		caps:     append([]string(nil), hello.Capabilities...),
+	}
+	var oldSess *tunnel.Session
+	var wasOldFocused bool
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
 		sess.Close(errors.New("slave shutting down"))
 		return
 	}
-	prevSess := a.activeSess
-	a.activeSess = sess
-	a.activeMasterID = trusted.NodeID
-	a.masterCaps = append([]string(nil), hello.Capabilities...)
-	a.lastClipText = ""
-	a.remoteControlled = false
+	if old := a.sessions[trusted.NodeID]; old != nil {
+		oldSess = old.sess
+		if a.focusedSess == old.sess {
+			wasOldFocused = true
+			a.focusedSess = nil
+			a.focusedMasterID = ""
+			a.focusedEnterSeq = 0
+			a.remoteControlled = false
+			a.focusedSessPtr.Store(nil)
+		}
+	}
+	a.sessions[trusted.NodeID] = ms
 	a.mu.Unlock()
 
-	if prevSess != nil {
-		if a.inputQ != nil {
-			a.inputQ.ClearMoves()
+	if oldSess != nil {
+		if wasOldFocused {
+			if a.inputQ != nil {
+				a.inputQ.ClearMoves()
+				a.inputQ.EnqueueReleaseAll()
+			} else {
+				_ = a.injector.ReleaseAll()
+			}
 		}
-		prevSess.Close(errors.New("replaced by new master session"))
+		oldSess.Close(errors.New("replaced by reconnecting master session"))
 	}
 
 	if err := sess.WriteJSON(proto.FrameHelloAck, ack); err != nil {
@@ -1299,17 +1494,19 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	}
 
 	a.mu.Lock()
-	isCurrent := a.activeSess == sess
-	if isCurrent {
-		a.activeSess = nil
-		a.activeMasterID = ""
-		a.activeEnterSeq = 0
-		a.masterCaps = nil
-		a.lastClipText = ""
+	if cur := a.sessions[trusted.NodeID]; cur != nil && cur.sess == sess {
+		delete(a.sessions, trusted.NodeID)
+	}
+	wasFocused := a.focusedSess == sess
+	if wasFocused {
+		a.focusedSess = nil
+		a.focusedMasterID = ""
+		a.focusedEnterSeq = 0
 		a.remoteControlled = false
+		a.focusedSessPtr.Store(nil)
 	}
 	a.mu.Unlock()
-	if isCurrent {
+	if wasFocused {
 		if a.inputQ != nil {
 			a.inputQ.ClearMoves()
 			a.inputQ.EnqueueReleaseAll()

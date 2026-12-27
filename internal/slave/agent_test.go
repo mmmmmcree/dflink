@@ -286,3 +286,227 @@ func TestSlaveUnreadyBouncesEnterAndReportsHelloError(t *testing.T) {
 		t.Fatalf("expected RemoteControlled to remain false when Enter is bounced")
 	}
 }
+
+func connectTestMaster(t *testing.T, agent *Agent, masterID *crypto.Identity, name string) *tls.Conn {
+	t.Helper()
+	if err := agent.TrustMaster(config.TrustedMaster{
+		NodeID:      masterID.NodeID,
+		Name:        name,
+		Fingerprint: masterID.Fingerprint,
+		PublicKey:   masterID.PublicKeyBase64(),
+		PairedAt:    time.Now().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := net.Dial("tcp", agent.ControlAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := tls.Client(raw, crypto.MasterTLSConfig(masterID, map[string]struct{}{agent.Identity().Fingerprint: {}}))
+	if err := tc.Handshake(); err != nil {
+		_ = tc.Close()
+		t.Fatal(err)
+	}
+	_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := proto.WriteJSON(tc, proto.FrameHello, proto.HelloMsg{
+		Version: proto.ProtocolVersion,
+		NodeID:  masterID.NodeID,
+		Name:    name,
+	}); err != nil {
+		_ = tc.Close()
+		t.Fatal(err)
+	}
+	typ, pl, err := proto.ReadFrame(tc)
+	if err != nil || typ != proto.FrameHelloAck {
+		_ = tc.Close()
+		t.Fatalf("%s expected HelloAck, got typ=%v err=%v", name, typ, err)
+	}
+	var ack proto.HelloAckMsg
+	if err := proto.UnmarshalJSON(pl, &ack); err != nil || !ack.OK {
+		_ = tc.Close()
+		t.Fatalf("%s bad HelloAck: %+v err=%v", name, ack, err)
+	}
+	return tc
+}
+
+func waitSlaveCond(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out: %s", msg)
+}
+
+func readLeaveFrame(t *testing.T, tc *tls.Conn, label string) proto.LeaveMsg {
+	t.Helper()
+	_ = tc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for i := 0; i < 16; i++ {
+		ft, fpl, err := proto.ReadFrame(tc)
+		if err != nil {
+			t.Fatalf("%s waiting for FrameLeave failed: %v", label, err)
+		}
+		if ft == proto.FrameLeave {
+			var lv proto.LeaveMsg
+			if err := proto.UnmarshalJSON(fpl, &lv); err != nil {
+				t.Fatalf("%s unmarshal LeaveMsg failed: %v", label, err)
+			}
+			return lv
+		}
+	}
+	t.Fatalf("%s did not receive FrameLeave", label)
+	return proto.LeaveMsg{}
+}
+
+func TestSlaveMultiMasterConcurrentAndPreempt(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultSlaveConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	if err := config.SaveSlaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	inj := kvm.NewMockInjector(1920, 1080)
+	agent, err := New(Options{
+		ConfigDir:           dir,
+		DisableIPC:          true,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		Injector:            inj,
+		Clipboard:           &kvm.MockClipboard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := agent.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+
+	masterAID, err := crypto.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	masterBID, err := crypto.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	connA := connectTestMaster(t, agent, masterAID, "master-a")
+	defer connA.Close()
+	connB := connectTestMaster(t, agent, masterBID, "master-b")
+	defer connB.Close()
+
+	// Both masters must remain concurrently connected.
+	waitSlaveCond(t, 2*time.Second, func() bool {
+		st := agent.Status()
+		return st.MasterConnected && len(st.ConnectedMasters) == 2
+	}, "both masters connected concurrently")
+
+	// masterA enters and injects KeyA.
+	if err := proto.WriteJSON(connA, proto.FrameEnter, proto.EnterMsg{Edge: "left", Pos: 0.5, Seq: 101}); err != nil {
+		t.Fatal(err)
+	}
+	waitSlaveCond(t, 2*time.Second, func() bool {
+		st := agent.Status()
+		return st.RemoteControlled && st.FocusedMaster == masterAID.NodeID
+	}, "masterA holds focus")
+
+	if err := proto.WriteFrame(connA, proto.FrameInput, kvm.EncodeInputEvent(kvm.InputEvent{
+		Type: kvm.InputKey, Code: kvm.KeyA, Down: true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	waitSlaveCond(t, 2*time.Second, func() bool {
+		for _, ev := range inj.Events() {
+			if ev.Type == kvm.InputKey && ev.Code == kvm.KeyA && ev.Down {
+				return true
+			}
+		}
+		return false
+	}, "masterA KeyA injected")
+
+	// While masterA holds focus, masterB's input and ReleaseAll must be ignored.
+	if err := proto.WriteFrame(connB, proto.FrameInput, kvm.EncodeInputEvent(kvm.InputEvent{
+		Type: kvm.InputKey, Code: kvm.KeyB, Down: true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.WriteFrame(connB, proto.FrameReleaseAll, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if st := agent.Status(); !st.RemoteControlled || st.FocusedMaster != masterAID.NodeID {
+		t.Fatalf("expected masterA to keep focus, got %+v", st)
+	}
+	for _, ev := range inj.Events() {
+		if ev.Type == kvm.InputKey && ev.Code == kvm.KeyB {
+			t.Fatalf("expected unfocused masterB KeyB to be ignored, got %+v", ev)
+		}
+	}
+
+	// masterB sends Enter -> preempts masterA (masterA receives FrameLeave) and KeyB IS injected.
+	if err := proto.WriteJSON(connB, proto.FrameEnter, proto.EnterMsg{Edge: "up", Pos: 0.5, Seq: 202}); err != nil {
+		t.Fatal(err)
+	}
+	lvA := readLeaveFrame(t, connA, "masterA preempt")
+	if lvA.Seq != 101 || lvA.Edge != "" {
+		t.Fatalf("unexpected preempt LeaveMsg to masterA: %+v", lvA)
+	}
+	waitSlaveCond(t, 2*time.Second, func() bool {
+		st := agent.Status()
+		return st.RemoteControlled && st.FocusedMaster == masterBID.NodeID
+	}, "masterB holds focus after preempt")
+
+	if err := proto.WriteFrame(connB, proto.FrameInput, kvm.EncodeInputEvent(kvm.InputEvent{
+		Type: kvm.InputKey, Code: kvm.KeyB, Down: true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	waitSlaveCond(t, 2*time.Second, func() bool {
+		for _, ev := range inj.Events() {
+			if ev.Type == kvm.InputKey && ev.Code == kvm.KeyB && ev.Down {
+				return true
+			}
+		}
+		return false
+	}, "masterB KeyB injected after preempt")
+
+	// Closing unfocused masterA must NOT disrupt masterB's focus or injection.
+	_ = connA.Close()
+	waitSlaveCond(t, 2*time.Second, func() bool {
+		return len(agent.Status().ConnectedMasters) == 1
+	}, "connected masters drops to 1 after masterA disconnect")
+	if st := agent.Status(); !st.RemoteControlled || st.FocusedMaster != masterBID.NodeID {
+		t.Fatalf("expected masterB to retain focus after masterA disconnect, got %+v", st)
+	}
+	inj.ClearEvents()
+	if err := proto.WriteFrame(connB, proto.FrameInput, kvm.EncodeInputEvent(kvm.InputEvent{
+		Type: kvm.InputKey, Code: kvm.KeyC, Down: true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	waitSlaveCond(t, 2*time.Second, func() bool {
+		for _, ev := range inj.Events() {
+			if ev.Type == kvm.InputKey && ev.Code == kvm.KeyC && ev.Down {
+				return true
+			}
+		}
+		return false
+	}, "masterB KeyC injected after masterA disconnect")
+
+	// Trigger local leave -> masterB receives FrameLeave and RemoteControlled returns false.
+	inj.TriggerLeave(kvm.EdgeUp, 0.5)
+	lvB := readLeaveFrame(t, connB, "masterB leave")
+	if lvB.Seq != 202 || lvB.Edge != "up" {
+		t.Fatalf("unexpected LeaveMsg to masterB: %+v", lvB)
+	}
+	waitSlaveCond(t, 2*time.Second, func() bool {
+		st := agent.Status()
+		return !st.RemoteControlled && st.FocusedMaster == ""
+	}, "RemoteControlled false after leave")
+}
