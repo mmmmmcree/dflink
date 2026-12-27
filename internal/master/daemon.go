@@ -874,7 +874,7 @@ func (d *Daemon) findConnectedNeighbor(fromX, fromY int, dir kvm.Edge) (peer con
 		if px != tx || py != ty {
 			continue
 		}
-		if pc := d.getController(p.NodeID); pc != nil && pc.isConnected() {
+		if pc := d.getController(p.NodeID); pc != nil && pc.isInputReady() {
 			return p, false, true
 		}
 	}

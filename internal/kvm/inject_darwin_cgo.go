@@ -410,16 +410,13 @@ func (m *macInjector) ReleaseAll() error {
 	return nil
 }
 
-func (m *macInjector) Reset(context.Context) error {
+func (m *macInjector) Reset(ctx context.Context) error {
 	m.mu.Lock()
 	m.leaveMask = 0
+	cb := m.onLeave
 	m.mu.Unlock()
 	_ = m.ReleaseAll()
-	m.mu.Lock()
-	m.bounds = m.effectiveBounds()
-	m.boundsUpdatedMs = time.Now().UnixMilli()
-	m.mu.Unlock()
-	return nil
+	return m.Start(ctx, cb)
 }
 
 func (m *macInjector) Stop() error {

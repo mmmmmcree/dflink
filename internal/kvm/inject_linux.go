@@ -139,9 +139,6 @@ func (in *linuxInjector) emitAbsPointLocked(ax, ay int32, forceNudge bool) error
 func (in *linuxInjector) Enter(p EnterParams) error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	if in.absDev == nil {
-		return nil
-	}
 	in.bounds = detectLinuxScreenRect(in.cfgW, in.cfgH)
 	x, y := in.bounds.EdgeEntryPoint(p.EntryEdge, p.NormPos, 6)
 	in.vx, in.vy = float64(x), float64(y)
@@ -155,6 +152,9 @@ func (in *linuxInjector) Enter(p EnterParams) error {
 	in.cooldownEndMs = time.Now().UnixMilli() + 60
 	in.wheelXAccum = 0
 	in.wheelYAccum = 0
+	if in.absDev == nil {
+		return nil
+	}
 
 	ax, ay := in.pixelToAbsLocked(in.vx, in.vy)
 	return in.emitAbsPointLocked(ax, ay, true)
@@ -176,10 +176,6 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 	in.mu.Lock()
 	km := in.kmDev
 	ad := in.absDev
-	if km == nil {
-		in.mu.Unlock()
-		return nil
-	}
 
 	switch ev.Type {
 	case InputMouseMoveRel:
@@ -212,6 +208,10 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 			in.mu.Unlock()
 			return err
 		}
+		if km == nil {
+			in.mu.Unlock()
+			return nil
+		}
 		in.remX += sdx
 		in.remY += sdy
 		ex := int32(math.Trunc(in.remX))
@@ -242,6 +242,10 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		return err
 
 	case InputMouseButton:
+		if km == nil {
+			in.mu.Unlock()
+			return nil
+		}
 		code := buttonToLinuxCode(ev.Button)
 		if code == 0 {
 			in.mu.Unlock()
@@ -261,6 +265,10 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		return err
 
 	case InputMouseWheel:
+		if km == nil {
+			in.mu.Unlock()
+			return nil
+		}
 		scale := in.scrollScale
 		if scale <= 0 {
 			scale = 1.0
@@ -301,6 +309,10 @@ func (in *linuxInjector) Inject(ev InputEvent) error {
 		return err
 
 	case InputKey:
+		if km == nil {
+			in.mu.Unlock()
+			return nil
+		}
 		code := ApplyKeyMap(ev.Code, in.swapCmdCtrl, in.keyMap)
 		val := int32(0)
 		if ev.Down {

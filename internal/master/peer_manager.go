@@ -132,6 +132,18 @@ func (pc *peerController) isConnected() bool {
 	return pc.sess != nil && !pc.sess.IsClosed()
 }
 
+func (pc *peerController) isInputReady() bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.sess != nil && !pc.sess.IsClosed() && pc.inputReady
+}
+
+func (pc *peerController) lastErrorString() string {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.lastError
+}
+
 func (pc *peerController) supportsFileTransfer() bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
@@ -246,6 +258,7 @@ func (pc *peerController) disconnect(reason error) {
 	pc.sess = nil
 	pc.state = "disconnected"
 	pc.connectedAddr = ""
+	pc.inputReady = false
 	pc.mu.Unlock()
 	if sess != nil {
 		sess.Close(reason)
@@ -328,7 +341,22 @@ func (pc *peerController) reset(ctx context.Context, hard bool) (proto.CmdResult
 	}
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return sess.SendReset(rctx, hard)
+	res, err := sess.SendReset(rctx, hard)
+	if err == nil {
+		pc.mu.Lock()
+		prevReady := pc.inputReady
+		pc.inputReady = res.InputReady
+		if res.InputReady {
+			pc.lastError = ""
+		} else if res.Message != "" {
+			pc.lastError = res.Message
+		}
+		pc.mu.Unlock()
+		if prevReady != res.InputReady {
+			pc.daemon.router.onPeerInputReadyChanged(pc.nodeID, res.InputReady)
+		}
+	}
+	return res, err
 }
 
 // reconnect runs the L0 -> L1 -> L2 -> (optional L3) recovery ladder.
@@ -591,6 +619,7 @@ func (pc *peerController) attachHandshakedConn(
 		},
 		OnStatus: func(st proto.StatusMsg) {
 			pc.mu.Lock()
+			prevReady := pc.inputReady
 			pc.inputReady = st.InputReady
 			if st.Elevated != nil {
 				v := *st.Elevated
@@ -609,6 +638,9 @@ func (pc *peerController) attachHandshakedConn(
 			pc.lastError = st.LastError
 			pc.clipStatus = st.ClipStatus
 			pc.mu.Unlock()
+			if prevReady != st.InputReady {
+				pc.daemon.router.onPeerInputReadyChanged(peer.NodeID, st.InputReady)
+			}
 		},
 	})
 
@@ -676,6 +708,7 @@ func (pc *peerController) attachHandshakedConn(
 			pc.sess = nil
 			pc.state = "disconnected"
 			pc.connectedAddr = ""
+			pc.inputReady = false
 			pc.capabilities = nil
 			pc.clipStatus = ""
 			pc.lastError = fmt.Sprintf("%v", s.Err())

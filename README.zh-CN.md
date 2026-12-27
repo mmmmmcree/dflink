@@ -58,7 +58,7 @@ dflink pair <token> --position right
 - **Windows**：请在**管理员 PowerShell** 中运行 `service install` / `update`，以自动放行防火墙（TCP `24801`、UDP `24802`）并以 `RunLevel: Highest` 运行（防止管理员窗口被 UIPI 静默拦截）。
 - **Linux**：配置 `/dev/uinput` 与 `input` 用户组权限（重新登录后生效）：
   ```bash
-  echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-dflink-uinput.rules
+  echo 'KERNEL=="uinput", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-dflink-uinput.rules
   sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
   sudo usermod -aG input $USER
   ```

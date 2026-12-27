@@ -45,6 +45,7 @@ type Options struct {
 	DisableIPC          bool
 	PingInterval        time.Duration
 	PongTimeout         time.Duration
+	InputRetryInterval  time.Duration
 	ReleaseLocalMaster  func()
 	Logger              *log.Logger
 }
@@ -304,6 +305,7 @@ func (a *Agent) Start(ctx context.Context) error {
 
 	a.inputQ = newSlaveInputQueue(a.injector)
 	a.inputQ.Start(ctx)
+	go a.retryInjectorLoop(ctx)
 	if a.clipCache != nil {
 		go a.clipCache.Prune()
 	}
@@ -444,6 +446,67 @@ func (a *Agent) isInputReady() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.inputReady
+}
+
+func (a *Agent) inputState() (ready bool, errMsg string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inputReady, a.inputErr
+}
+
+func (a *Agent) tryRecoverInjector(ctx context.Context) bool {
+	a.resetMu.Lock()
+	defer a.resetMu.Unlock()
+	select {
+	case <-a.closedCh:
+		return false
+	case <-ctx.Done():
+		return false
+	default:
+	}
+	if a.isInputReady() {
+		return true
+	}
+	var err error
+	if a.inputQ != nil {
+		err = a.inputQ.EnqueueStart(ctx, a.onLocalLeave)
+	} else {
+		err = a.injector.Start(ctx, a.onLocalLeave)
+	}
+	if err != nil {
+		a.mu.Lock()
+		a.inputReady = false
+		a.inputErr = err.Error()
+		a.mu.Unlock()
+		return false
+	}
+	a.mu.Lock()
+	a.inputReady = true
+	a.inputErr = ""
+	a.mu.Unlock()
+	a.logger.Printf("input injector recovered and is now ready")
+	return true
+}
+
+func (a *Agent) retryInjectorLoop(ctx context.Context) {
+	interval := a.opts.InputRetryInterval
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.closedCh:
+			return
+		case <-ticker.C:
+			if !a.isInputReady() {
+				_ = a.tryRecoverInjector(ctx)
+			}
+		}
+	}
 }
 
 // notifyLocalMasterRelease asks a co-located Master daemon (if running on the same machine)
@@ -1007,6 +1070,7 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 	coordScale := a.injector.CoordScale()
 	elev := a.injectorElevated()
 	sys := a.injectorSystem()
+	inputReady, inputErr := a.inputState()
 	ack := proto.HelloAckMsg{
 		OK:           true,
 		Version:      proto.ProtocolVersion,
@@ -1018,13 +1082,15 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		ScreenWidth:  b.W,
 		ScreenHeight: b.H,
 		CoordScale:   coordScale,
-		InputReady:   a.isInputReady(),
+		InputReady:   inputReady,
 		Elevated:     elev,
 		System:       sys,
 		Capabilities: []string{proto.CapFileTransfer},
 	}
 	if resetErr != nil {
 		ack.ErrorMessage = resetErr.Error()
+	} else if !inputReady && inputErr != "" {
+		ack.ErrorMessage = inputErr
 	}
 
 	var sess *tunnel.Session
@@ -1033,6 +1099,15 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		PongTimeout:  a.opts.PongTimeout,
 		SendPings:    false,
 		OnEnter: func(msg proto.EnterMsg) {
+			if !a.isInputReady() {
+				a.logger.Printf("rejecting enter (seq=%d): input injector not ready", msg.Seq)
+				go func(s *tunnel.Session, seq uint64) {
+					if s != nil && !s.IsClosed() {
+						_ = s.SendLeave(proto.LeaveMsg{Edge: "", Pos: 0.5, Seq: seq})
+					}
+				}(sess, msg.Seq)
+				return
+			}
 			// Release any co-located Master focus BEFORE marking remoteControlled=true
 			// so observers never see RemoteControlled while a previous /v1/focus local IPC is still in flight.
 			a.notifyLocalMasterRelease()
@@ -1180,7 +1255,8 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 		go func() {
 			ticker := time.NewTicker(500 * time.Millisecond)
 			defer ticker.Stop()
-			lastErr := ""
+			lastReady := inputReady
+			lastErr := ack.ErrorMessage
 			lastClip := ""
 			for {
 				select {
@@ -1189,22 +1265,23 @@ func (a *Agent) handleTrustedSession(ctx context.Context, tc *tls.Conn, masterNo
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					curErr := ""
-					if hasDP {
+					curReady, curErr := a.inputState()
+					if curErr == "" && hasDP {
 						curErr = dp.LastInputError()
 					}
 					curClip := a.getClipNote()
-					if curErr == lastErr && curClip == lastClip {
+					if curReady == lastReady && curErr == lastErr && curClip == lastClip {
 						continue
 					}
 					if curErr != lastErr && curErr != "" {
 						a.logger.Printf("input error: %s", curErr)
 					}
+					lastReady = curReady
 					lastErr = curErr
 					lastClip = curClip
 					curB := a.injector.ScreenBounds()
 					_ = sess.SendStatus(proto.StatusMsg{
-						InputReady:   a.isInputReady(),
+						InputReady:   curReady,
 						ScreenWidth:  curB.W,
 						ScreenHeight: curB.H,
 						Elevated:     elev,

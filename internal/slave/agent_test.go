@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,5 +178,111 @@ func TestSlavePairingLockoutAndOversizedPreAuth(t *testing.T) {
 	}
 	if agent.Status().PairingActive {
 		t.Fatalf("expected pairing window locked after %d failed attempts", maxPairFailures)
+	}
+}
+
+func TestSlaveUnreadyBouncesEnterAndReportsHelloError(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultSlaveConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	if err := config.SaveSlaveConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	inj := kvm.NewMockInjector(1920, 1080)
+	inj.SetStartError(errors.New("open /dev/uinput: permission denied"))
+	agent, err := New(Options{
+		ConfigDir:           dir,
+		DisableIPC:          true,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		InputRetryInterval:  10 * time.Second,
+		Injector:            inj,
+		Clipboard:           &kvm.MockClipboard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := agent.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+
+	masterID, err := crypto.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.TrustMaster(config.TrustedMaster{
+		NodeID:      masterID.NodeID,
+		Name:        "test-master",
+		Fingerprint: masterID.Fingerprint,
+		PublicKey:   masterID.PublicKeyBase64(),
+		PairedAt:    time.Now().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := net.Dial("tcp", agent.ControlAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := tls.Client(raw, crypto.MasterTLSConfig(masterID, map[string]struct{}{agent.Identity().Fingerprint: {}}))
+	defer tc.Close()
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	_ = tc.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if err := proto.WriteJSON(tc, proto.FrameHello, proto.HelloMsg{
+		Version: proto.ProtocolVersion,
+		NodeID:  masterID.NodeID,
+		Name:    "test-master",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	typ, pl, err := proto.ReadFrame(tc)
+	if err != nil || typ != proto.FrameHelloAck {
+		t.Fatalf("expected HelloAck, got typ=%v err=%v", typ, err)
+	}
+	var ack proto.HelloAckMsg
+	if err := proto.UnmarshalJSON(pl, &ack); err != nil {
+		t.Fatal(err)
+	}
+	if !ack.OK || ack.InputReady || !strings.Contains(ack.ErrorMessage, "permission denied") {
+		t.Fatalf("unexpected HelloAck: %+v", ack)
+	}
+
+	if err := proto.WriteJSON(tc, proto.FrameEnter, proto.EnterMsg{
+		Edge: "right",
+		Pos:  0.5,
+		Seq:  7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotLeave *proto.LeaveMsg
+	for i := 0; i < 8; i++ {
+		ft, fpl, rerr := proto.ReadFrame(tc)
+		if rerr != nil {
+			t.Fatalf("waiting for FrameLeave failed: %v", rerr)
+		}
+		if ft == proto.FrameLeave {
+			var lv proto.LeaveMsg
+			if err := proto.UnmarshalJSON(fpl, &lv); err != nil {
+				t.Fatal(err)
+			}
+			gotLeave = &lv
+			break
+		}
+	}
+	if gotLeave == nil {
+		t.Fatalf("expected FrameLeave bounce when slave injector is not ready")
+	}
+	if gotLeave.Seq != 7 || gotLeave.Edge != "" {
+		t.Fatalf("unexpected bounce LeaveMsg: %+v", *gotLeave)
+	}
+	if agent.Status().RemoteControlled {
+		t.Fatalf("expected RemoteControlled to remain false when Enter is bounced")
 	}
 }

@@ -131,7 +131,7 @@ func ioctlVal(fd uintptr, req uintptr, val uintptr) error {
 func openUInputDevices() (kbdMouse *os.File, absDev *os.File, err error) {
 	km, err := os.OpenFile("/dev/uinput", os.O_WRONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open /dev/uinput failed (configure udev rule & add user to 'input' group): %w", err)
+		return nil, nil, fmt.Errorf("open /dev/uinput failed (configure udev rule with TAG+=\"uaccess\" / GROUP=\"input\" & trigger udevadm): %w", err)
 	}
 	fd := km.Fd()
 	for _, ev := range []uintptr{evSyn, evKey, evRel} {

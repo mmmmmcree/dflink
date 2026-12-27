@@ -455,6 +455,12 @@ func (r *Router) switchToPeer(peerID string, fromEdge kvm.Edge, normPos float64,
 	if !ok {
 		return fmt.Errorf("peer %s not found", peerID)
 	}
+	if !pc.isInputReady() {
+		if detail := pc.lastErrorString(); detail != "" {
+			return fmt.Errorf("peer %q input is not ready: %s", peer.Name, detail)
+		}
+		return fmt.Errorf("peer %q input is not ready", peer.Name)
+	}
 
 	// If switching directly from peerA -> peerB, release held keys on peerA first.
 	r.mu.Lock()
@@ -639,7 +645,7 @@ func (r *Router) switchPeerToPeer(fromPeerID string, expectedSeq uint64, toPeerI
 		toSess = toPC.activeSession()
 	}
 	toPeer, ok := r.daemon.getPeerCopy(toPeerID)
-	if !ok || toSess == nil || toSess.IsClosed() {
+	if !ok || toSess == nil || toSess.IsClosed() || !toPC.isInputReady() {
 		r.mu.Lock()
 		r.activePeerID = ""
 		r.activeEnterSeq = 0
@@ -911,6 +917,19 @@ func (r *Router) onPeerClipFilesOffer(fromPeerID string, msg proto.ClipFilesOffe
 			}
 		}
 	}()
+}
+
+func (r *Router) onPeerInputReadyChanged(peerID string, ready bool) {
+	if !ready {
+		r.mu.Lock()
+		active := r.activePeerID == peerID
+		r.mu.Unlock()
+		if active {
+			r.daemon.logger.Printf("active peer %s input became unavailable; snapping focus back to local", peerID)
+			_ = r.returnToLocalIfMatch(peerID, 0, kvm.EdgeNone, 0.5)
+		}
+	}
+	r.syncActivePeerConfig()
 }
 
 func (r *Router) onPeerDisconnected(peerID string) {

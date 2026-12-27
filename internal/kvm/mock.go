@@ -102,6 +102,7 @@ type MockInjector struct {
 	swapCmdCtrl bool
 	keyMap      map[uint16]uint16
 	events      []InputEvent
+	startErr    error
 	releases    atomic.Int32
 	resets      atomic.Int32
 }
@@ -119,8 +120,24 @@ func NewMockInjector(w, h int) *MockInjector {
 func (m *MockInjector) Start(_ context.Context, onLeave func(edge Edge, normPos float64)) error {
 	m.mu.Lock()
 	m.onLeave = onLeave
+	err := m.startErr
 	m.mu.Unlock()
-	return nil
+	return err
+}
+
+func (m *MockInjector) SetStartError(err error) {
+	m.mu.Lock()
+	m.startErr = err
+	m.mu.Unlock()
+}
+
+func (m *MockInjector) LastInputError() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.startErr != nil {
+		return m.startErr.Error()
+	}
+	return ""
 }
 
 func (m *MockInjector) Enter(p EnterParams) error {

@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1656,4 +1657,138 @@ func TestPeerKeyMapConfigAndHotUpdate(t *testing.T) {
 	if got := inj.Events()[0].Code; got != kvm.KeyCapsLock {
 		t.Fatalf("expected unmapped CapsLock (%d), got %d", kvm.KeyCapsLock, got)
 	}
+}
+
+func TestUnreadySlaveBlocksFocusAndAutoRecovers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slaveDir := t.TempDir()
+	scfg, err := config.LoadSlaveConfig(slaveDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scfg.Name = "slave-linux"
+	scfg.ListenAddr = "127.0.0.1:0"
+	if err := config.SaveSlaveConfig(slaveDir, scfg); err != nil {
+		t.Fatal(err)
+	}
+
+	inj := kvm.NewMockInjector(3840, 2400)
+	inj.SetStartError(errors.New("open /dev/uinput: permission denied"))
+	s, err := slave.New(slave.Options{
+		ConfigDir:           slaveDir,
+		DisableIPC:          true,
+		DiscoveryListenAddr: "127.0.0.1:0",
+		PingInterval:        100 * time.Millisecond,
+		PongTimeout:         1 * time.Second,
+		InputRetryInterval:  40 * time.Millisecond,
+		Logger:              log.New(io.Discard, "", 0),
+		Injector:            inj,
+		Clipboard:           &kvm.MockClipboard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pairResp := s.StartPairingWindow(2 * time.Minute)
+	if _, err := m.Pair(ctx, pairResp.Token, s.ControlAddr(), "left", "linux-slave", false); err != nil {
+		t.Fatalf("pair failed: %v", err)
+	}
+
+	st := m.Status()
+	if len(st.Peers) != 1 {
+		t.Fatalf("expected 1 peer, got %d", len(st.Peers))
+	}
+	p := st.Peers[0]
+	if p.State != "connected" || p.InputReady {
+		t.Fatalf("expected connected & input_ready=false, got state=%s input_ready=%v", p.State, p.InputReady)
+	}
+	if !strings.Contains(p.LastError, "permission denied") {
+		t.Fatalf("expected initial last_error to contain 'permission denied', got %q", p.LastError)
+	}
+	if kvm.HasLeaveEdge(mCap.EdgeMask(), kvm.EdgeLeft) {
+		t.Fatalf("expected EdgeLeft to be excluded from edge mask while slave input is unready, mask=%08b", mCap.EdgeMask())
+	}
+
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeLeft, NormPos: 0.5})
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureSwitchDir, Edge: kvm.EdgeLeft})
+	time.Sleep(80 * time.Millisecond)
+	if m.Status().ActiveFocus != "local" || mCap.IsRemoteActive() {
+		t.Fatalf("expected focus to stay local on edge/hotkey switch when slave unready, focus=%s active=%v", m.Status().ActiveFocus, mCap.IsRemoteActive())
+	}
+
+	err = m.FocusPeer("linux-slave")
+	if err == nil || !strings.Contains(err.Error(), "input is not ready") || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected FocusPeer error describing unready input and cause, got: %v", err)
+	}
+	if m.Status().ActiveFocus != "local" || mCap.IsRemoteActive() {
+		t.Fatalf("expected focus to stay local after rejected FocusPeer")
+	}
+
+	// Simulate /dev/uinput permissions becoming available; slave retries and master updates automatically.
+	inj.SetStartError(nil)
+	waitForCondition(t, 3*time.Second, func() bool {
+		cur := m.Status()
+		return len(cur.Peers) == 1 && cur.Peers[0].InputReady && cur.Peers[0].LastError == "" && kvm.HasLeaveEdge(mCap.EdgeMask(), kvm.EdgeLeft)
+	}, "slave auto-recovery to input_ready=true and EdgeLeft enabled")
+
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureEdgeHit, Edge: kvm.EdgeLeft, NormPos: 0.5})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "linux-slave"
+	}, "focus switches to recovered linux-slave")
+	mCap.Emit(kvm.CaptureEvent{Kind: kvm.CaptureInput, Input: kvm.InputEvent{Type: kvm.InputKey, Code: kvm.KeyA, Down: true}})
+	waitForCondition(t, 2*time.Second, func() bool {
+		return len(inj.Events()) >= 1
+	}, "input event reaches recovered slave")
+}
+
+func TestActivePeerBecomingUnreadySnapsFocusLocal(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, _, _ := newTestSlave(t, t.TempDir())
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	m, mCap, _ := newTestMaster(t, t.TempDir(), s.DiscoveryAddr())
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	pairResp := s.StartPairingWindow(2 * time.Minute)
+	peer, err := m.Pair(ctx, pairResp.Token, s.ControlAddr(), "left", "active-linux", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.FocusPeer("active-linux"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mCap.IsRemoteActive() && m.Status().ActiveFocus == "active-linux"
+	}, "focus active on active-linux")
+
+	pc := m.getController(peer.NodeID)
+	pc.mu.Lock()
+	pc.inputReady = false
+	pc.lastError = "device lost"
+	pc.mu.Unlock()
+	m.router.onPeerInputReadyChanged(peer.NodeID, false)
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !mCap.IsRemoteActive() && m.Status().ActiveFocus == "local" && !kvm.HasLeaveEdge(mCap.EdgeMask(), kvm.EdgeLeft)
+	}, "focus snapped back to local and EdgeLeft cleared when peer became unready")
 }

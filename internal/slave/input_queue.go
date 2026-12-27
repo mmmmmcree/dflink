@@ -19,6 +19,7 @@ const (
 	qItemReleaseAll
 	qItemConfig
 	qItemReset
+	qItemStart
 )
 
 type slaveQueueItem struct {
@@ -26,6 +27,7 @@ type slaveQueueItem struct {
 	input   kvm.InputEvent
 	enter   kvm.EnterParams
 	cfg     kvm.InjectorConfig
+	onLeave func(kvm.Edge, float64)
 	resetCh chan error
 }
 
@@ -221,6 +223,26 @@ func (q *slaveInputQueue) EnqueueReset(ctx context.Context) error {
 	}
 }
 
+func (q *slaveInputQueue) EnqueueStart(ctx context.Context, onLeave func(kvm.Edge, float64)) error {
+	ch := make(chan error, 1)
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return context.Canceled
+	}
+	q.appendLocked(slaveQueueItem{kind: qItemStart, onLeave: onLeave, resetCh: ch})
+	q.mu.Unlock()
+	q.signal()
+	select {
+	case err := <-ch:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-q.stopCh:
+		return context.Canceled
+	}
+}
+
 func (q *slaveInputQueue) ClearMoves() {
 	q.mu.Lock()
 	q.dropMovesLocked()
@@ -289,6 +311,11 @@ func (q *slaveInputQueue) run(ctx context.Context) {
 				_ = q.injector.UpdateConfig(it.cfg)
 			case qItemReset:
 				err := q.injector.Reset(ctx)
+				if it.resetCh != nil {
+					it.resetCh <- err
+				}
+			case qItemStart:
+				err := q.injector.Start(ctx, it.onLeave)
 				if it.resetCh != nil {
 					it.resetCh <- err
 				}

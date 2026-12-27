@@ -58,7 +58,7 @@ dflink pair <token> --position right
 - **Windows**: Run `service install` / `update` in an **Administrator PowerShell** to configure firewall rules (TCP `24801`, UDP `24802`) and run at `RunLevel: Highest` (required so Slave can control elevated windows without UIPI blocking).
 - **Linux**: Grant `/dev/uinput` and `input` group access (re-login to apply):
   ```bash
-  echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-dflink-uinput.rules
+  echo 'KERNEL=="uinput", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-dflink-uinput.rules
   sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
   sudo usermod -aG input $USER
   ```
