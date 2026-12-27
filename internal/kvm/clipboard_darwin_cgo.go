@@ -11,6 +11,7 @@ char *dflinkMacPasteboardReadText(void);
 int dflinkMacPasteboardWriteText(const char *text);
 char *dflinkMacPasteboardReadFilesJSON(void);
 int dflinkMacPasteboardWriteFilesJSON(const char *jsonStr);
+int dflinkMacIsFrontmostVSCode(void);
 */
 import "C"
 
@@ -93,6 +94,10 @@ func (d *darwinNativeClipboard) WriteText(text string) error {
 	return nil
 }
 
+func macIsFrontmostVSCode() bool {
+	return C.dflinkMacIsFrontmostVSCode() != 0
+}
+
 func (d *darwinNativeClipboard) ReadFiles() ([]string, error) {
 	files, _, err := d.readSnapshot()
 	return files, err
@@ -129,4 +134,8 @@ func (d *darwinNativeClipboard) WriteFiles(paths []string) error {
 	d.snapText = ""
 	d.snapMu.Unlock()
 	return nil
+}
+
+func macIsFrontmostVSCode() bool {
+	return C.dflinkMacIsFrontmostVSCode() != 0
 }

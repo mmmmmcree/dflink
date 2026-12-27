@@ -123,6 +123,29 @@ func TestKeyMapPresetsRulesAndPriority(t *testing.T) {
 	if _, err := ParseKeyMapSpec("bogus=lctrl"); err == nil {
 		t.Fatalf("expected error on unknown key name")
 	}
+
+	// Preset: win-compat (mode stored in _mode, excluded from CompileKeyMap)
+	wc, err := ParseKeyMapSpec("win-compat,capslock=lctrl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if KeyMapMode(wc) != KeyMapModeWinCompat {
+		t.Fatalf("KeyMapMode = %q, want %q", KeyMapMode(wc), KeyMapModeWinCompat)
+	}
+	if got := FormatKeyMap(wc); got != "win-compat,capslock=lctrl" {
+		t.Fatalf("FormatKeyMap = %q, want win-compat,capslock=lctrl", got)
+	}
+	compiledWC := CompileKeyMap(wc)
+	if len(compiledWC) != 1 || compiledWC[KeyCapsLock] != KeyLeftCtrl {
+		t.Fatalf("CompileKeyMap should skip %q, got %+v", KeyMapModeKey, compiledWC)
+	}
+	validatedWC, err := ValidateKeyMap(wc)
+	if err != nil || KeyMapMode(validatedWC) != KeyMapModeWinCompat {
+		t.Fatalf("ValidateKeyMap(win-compat) = (%+v, %v)", validatedWC, err)
+	}
+	if _, err := ValidateKeyMap(map[string]string{KeyMapModeKey: "unknown"}); err == nil {
+		t.Fatalf("expected error on unknown key_map mode")
+	}
 }
 
 func TestEdgeMaskStateAndAsyncTextWriter(t *testing.T) {

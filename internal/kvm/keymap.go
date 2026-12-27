@@ -644,7 +644,21 @@ func expandModifierGroup(name string) (left, right uint16, isGroup bool) {
 	}
 }
 
-// ParseKeyMapSpec parses presets (mac, mac-pos, none) and comma-separated rules
+const (
+	// KeyMapModeKey stores an optional translation mode inside KeyMap without changing wire protocol.
+	KeyMapModeKey       = "_mode"
+	KeyMapModeWinCompat = "win-compat"
+)
+
+// KeyMapMode returns the normalized translation mode stored in m, if any.
+func KeyMapMode(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(m[KeyMapModeKey]))
+}
+
+// ParseKeyMapSpec parses presets (mac, mac-pos, win-compat, none) and comma-separated rules
 // (`A<->B`, `A<>B`, `A=B`, `A->B`, `A:B`) into a normalized canonical name map.
 func ParseKeyMapSpec(spec string) (map[string]string, error) {
 	trimmed := strings.TrimSpace(spec)
@@ -686,6 +700,9 @@ func ParseKeyMapSpec(spec string) (map[string]string, error) {
 			setPair(KeyLeftMeta, KeyLeftAlt)
 			setPair(KeyRightAlt, KeyRightMeta)
 			setPair(KeyRightMeta, KeyRightAlt)
+			continue
+		case "win-compat", "windows-mac", "win-mac":
+			out[KeyMapModeKey] = KeyMapModeWinCompat
 			continue
 		}
 
@@ -782,6 +799,14 @@ func ValidateKeyMap(m map[string]string) (map[string]string, error) {
 	}
 	out := make(map[string]string, len(m))
 	for k, v := range m {
+		if k == KeyMapModeKey {
+			mode := strings.ToLower(strings.TrimSpace(v))
+			if mode != KeyMapModeWinCompat {
+				return nil, fmt.Errorf("unknown key_map mode %q", v)
+			}
+			out[KeyMapModeKey] = KeyMapModeWinCompat
+			continue
+		}
 		kc, ok1 := ParseKeyName(k)
 		if !ok1 {
 			return nil, fmt.Errorf("unknown source key %q in key_map", k)
@@ -805,6 +830,9 @@ func CompileKeyMap(m map[string]string) map[uint16]uint16 {
 	}
 	out := make(map[uint16]uint16, len(m))
 	for k, v := range m {
+		if k == KeyMapModeKey {
+			continue
+		}
 		kc, ok1 := ParseKeyName(k)
 		vc, ok2 := ParseKeyName(v)
 		if ok1 && ok2 {
@@ -824,10 +852,16 @@ func FormatKeyMap(m map[string]string) string {
 	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
+		if k == KeyMapModeKey {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	parts := make([]string, 0, len(keys))
+	parts := make([]string, 0, len(keys)+1)
+	if mode := KeyMapMode(m); mode != "" {
+		parts = append(parts, mode)
+	}
 	for _, k := range keys {
 		parts = append(parts, k+"="+m[k])
 	}

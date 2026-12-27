@@ -97,3 +97,21 @@ int dflinkMacPasteboardWriteFilesJSON(const char *jsonStr) {
         return [pb writeObjects:urls] ? 0 : -1;
     }
 }
+
+int dflinkMacIsFrontmostVSCode(void) {
+    @autoreleasepool {
+        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (!app) {
+            return 0;
+        }
+        NSString *bid = [app bundleIdentifier];
+        if (!bid) {
+            return 0;
+        }
+        if ([bid isEqualToString:@"com.microsoft.VSCode"] ||
+            [bid isEqualToString:@"com.microsoft.VSCodeInsiders"]) {
+            return 1;
+        }
+        return 0;
+    }
+}

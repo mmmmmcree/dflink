@@ -113,6 +113,7 @@ Master CLI commands (talk to running master daemon):
   dflink peer <list|add|remove>
 
 Keymap presets & rules (--keymap SPEC):
+  win-compat                         full Windows keyboard/shortcut logic on macOS (Ctrl+C/V everywhere, Win+C/Ctrl+Shift+C=SIGINT, Alt+Tab, Home/End, Win+*)
   mac | win-to-mac | swap-cmd-ctrl   swap Ctrl <-> Cmd/Meta (semantic shortcuts)
   mac-pos | swap-alt-meta            swap Alt/Opt <-> Cmd/Meta (physical thumb key)
   none                               clear custom keymap

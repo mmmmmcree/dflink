@@ -469,6 +469,7 @@ type EnterParams struct {
 	LeaveEdges   []Edge
 	SwapCmdCtrl  bool
 	KeyMap       map[uint16]uint16
+	KeyMapMode   string
 	MouseScale   float64
 	ScrollScale  float64
 	InvertScroll bool
@@ -479,6 +480,7 @@ type InjectorConfig struct {
 	LeaveEdges   []Edge
 	SwapCmdCtrl  bool
 	KeyMap       map[uint16]uint16
+	KeyMapMode   string
 	MouseScale   float64
 	ScrollScale  float64
 	InvertScroll bool
