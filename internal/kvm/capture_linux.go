@@ -30,6 +30,8 @@ type linuxCapturer struct {
 	devs         []*os.File
 	mouseDevs    []*os.File
 	kbdDevs      []*os.File
+	tpMu         sync.Mutex
+	touchpads    []*touchpadState
 	remoteActive atomic.Bool
 	edgeMask     EdgeMaskState
 	cooldownEnd  atomic.Int64
@@ -87,20 +89,32 @@ func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) e
 	c.mu.Unlock()
 
 	paths, _ := filepath.Glob("/dev/input/event*")
+	type tpEntry struct {
+		f     *os.File
+		state *touchpadState
+		isKbd bool
+	}
 	var opened, mice, kbds []*os.File
+	var tpEntries []tpEntry
+	var tpStates []*touchpadState
 	for _, p := range paths {
 		f, err := os.Open(p)
 		if err != nil {
 			continue
 		}
-		isMouse, isKbd := classifyEvdev(f)
-		if isMouse || isKbd {
+		isMouse, isKbd, isTP, tpCfg := classifyEvdev(f)
+		if isMouse || isKbd || isTP {
 			opened = append(opened, f)
-			if isMouse {
+			if isMouse || isTP {
 				mice = append(mice, f)
 			}
 			if isKbd {
 				kbds = append(kbds, f)
+			}
+			if isTP {
+				st := newTouchpadState(tpCfg)
+				tpStates = append(tpStates, st)
+				tpEntries = append(tpEntries, tpEntry{f: f, state: st, isKbd: isKbd})
 			}
 		} else {
 			_ = f.Close()
@@ -115,6 +129,9 @@ func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) e
 	c.mouseDevs = mice
 	c.kbdDevs = kbds
 	c.grabMu.Unlock()
+	c.tpMu.Lock()
+	c.touchpads = tpStates
+	c.tpMu.Unlock()
 
 	go func() {
 		for {
@@ -148,8 +165,16 @@ func (c *linuxCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) e
 		}
 	}()
 
+	tpByFile := make(map[*os.File]tpEntry, len(tpEntries))
+	for _, e := range tpEntries {
+		tpByFile[e.f] = e
+	}
 	for _, f := range opened {
-		go c.readLoop(cctx, f)
+		if e, ok := tpByFile[f]; ok {
+			go c.readTouchpadLoop(cctx, e.f, e.state, e.isKbd)
+		} else {
+			go c.readLoop(cctx, f)
+		}
 	}
 	go func() {
 		select {
@@ -186,20 +211,20 @@ func testBit(bits []byte, bit int) bool {
 	return bits[idx]&(1<<uint(bit%8)) != 0
 }
 
-// classifyEvdev selects real keyboards (having KEY_A/KEY_SPACE/KEY_ENTER)
-// and relative mice (having REL_X and REL_Y), skipping virtual dflink devices,
-// power/lid switches, audio jacks, and EV_ABS-only laptop touchpads.
-func classifyEvdev(f *os.File) (isMouse, isKbd bool) {
+// classifyEvdev selects real keyboards (having KEY_A/KEY_SPACE/KEY_ENTER),
+// relative mice (having REL_X and REL_Y), and multitouch/single-touch laptop touchpads
+// (EV_ABS + BTN_TOOL_FINGER), skipping virtual dflink devices, switches, and audio jacks.
+func classifyEvdev(f *os.File) (isMouse, isKbd, isTouchpad bool, tpCfg touchpadConfig) {
 	var nameBuf [256]byte
 	if err := ioctlPtr(f.Fd(), evIocGName(uintptr(len(nameBuf))), unsafe.Pointer(&nameBuf[0])); err == nil {
 		name := strings.TrimSpace(string(bytes.TrimRight(nameBuf[:], "\x00")))
 		if strings.HasPrefix(name, uinputNamePrefix) {
-			return false, false
+			return false, false, false, touchpadConfig{}
 		}
 	}
 	var evBits [4]byte
 	if err := ioctlPtr(f.Fd(), evIocGBit(0, uintptr(len(evBits))), unsafe.Pointer(&evBits[0])); err != nil {
-		return false, false
+		return false, false, false, touchpadConfig{}
 	}
 	if testBit(evBits[:], evRel) {
 		var relBits [4]byte
@@ -209,15 +234,48 @@ func classifyEvdev(f *os.File) (isMouse, isKbd bool) {
 			}
 		}
 	}
-	if testBit(evBits[:], evKey) {
-		var keyBits [32]byte
+	var keyBits [96]byte
+	hasKey := testBit(evBits[:], evKey)
+	if hasKey {
 		if err := ioctlPtr(f.Fd(), evIocGBit(evKey, uintptr(len(keyBits))), unsafe.Pointer(&keyBits[0])); err == nil {
 			if testBit(keyBits[:], int(KeyA)) && testBit(keyBits[:], int(KeySpace)) && testBit(keyBits[:], int(KeyEnter)) {
 				isKbd = true
 			}
+		} else {
+			hasKey = false
 		}
 	}
-	return isMouse, isKbd
+	if !isMouse && hasKey && testBit(evBits[:], evAbs) && testBit(keyBits[:], btnToolFinger) {
+		var absBits [8]byte
+		if err := ioctlPtr(f.Fd(), evIocGBit(evAbs, uintptr(len(absBits))), unsafe.Pointer(&absBits[0])); err == nil {
+			hasMT := testBit(absBits[:], absMTPositionX) && testBit(absBits[:], absMTPositionY)
+			hasST := testBit(absBits[:], absX) && testBit(absBits[:], absY)
+			if hasMT || hasST {
+				isTouchpad = true
+				tpCfg.HasMT = hasMT
+				codeX, codeY := uintptr(absX), uintptr(absY)
+				if hasMT {
+					codeX, codeY = absMTPositionX, absMTPositionY
+				}
+				var infoX, infoY inputAbsInfo
+				if err := ioctlPtr(f.Fd(), evIocGAbs(codeX), unsafe.Pointer(&infoX)); err == nil {
+					tpCfg.MinX = infoX.Minimum
+					tpCfg.MaxX = infoX.Maximum
+					tpCfg.ResX = infoX.Resolution
+				}
+				if err := ioctlPtr(f.Fd(), evIocGAbs(codeY), unsafe.Pointer(&infoY)); err == nil {
+					tpCfg.MinY = infoY.Minimum
+					tpCfg.MaxY = infoY.Maximum
+					tpCfg.ResY = infoY.Resolution
+				}
+				var props [4]byte
+				if err := ioctlPtr(f.Fd(), evIocGProp(uintptr(len(props))), unsafe.Pointer(&props[0])); err == nil {
+					tpCfg.IsButtonPad = testBit(props[:], inputPropButtonPad)
+				}
+			}
+		}
+	}
+	return isMouse, isKbd, isTouchpad, tpCfg
 }
 
 func (c *linuxCapturer) hasHeldLocalKeys() bool {
@@ -226,15 +284,26 @@ func (c *linuxCapturer) hasHeldLocalKeys() bool {
 	return c.lCtrlDown || c.rCtrlDown || c.lAltDown || c.rAltDown || c.lShiftDown || c.rShiftDown || c.arrowDown
 }
 
+func (c *linuxCapturer) resetTouchpads(toRemote bool) {
+	c.tpMu.Lock()
+	for _, tp := range c.touchpads {
+		tp.ResetTransition(toRemote)
+	}
+	c.tpMu.Unlock()
+}
+
 func (c *linuxCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float64) error {
+	bounds := detectLinuxScreenRect(0, 0)
 	c.mu.Lock()
+	c.bounds = bounds
 	if !active {
 		c.cooldownEnd.Store(time.Now().UnixMilli() + 60)
 		if warpEdge != EdgeNone {
-			c.vx, c.vy = c.bounds.EdgeEntryPoint(warpEdge, normPos, 6)
+			c.vx, c.vy = c.bounds.EdgeEntryPoint(warpEdge, normPos, 24)
 		}
 	}
 	c.mu.Unlock()
+	c.resetTouchpads(active)
 
 	if !active {
 		c.remoteActive.Store(false)
@@ -301,6 +370,9 @@ func (c *linuxCapturer) Stop() error {
 	c.mouseDevs = nil
 	c.kbdDevs = nil
 	c.grabMu.Unlock()
+	c.tpMu.Lock()
+	c.touchpads = nil
+	c.tpMu.Unlock()
 	return nil
 }
 
@@ -349,6 +421,59 @@ func (c *linuxCapturer) readLoop(ctx context.Context, f *os.File) {
 			}
 		case evKey:
 			c.handleKeyEvent(ev)
+		}
+	}
+}
+
+func (c *linuxCapturer) readTouchpadLoop(ctx context.Context, f *os.File, tp *touchpadState, isKbd bool) {
+	var ev linuxInputEvent
+	evSize := int(unsafe.Sizeof(ev))
+	buf := make([]byte, evSize)
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		n, err := f.Read(buf)
+		if err != nil || n != evSize {
+			return
+		}
+		ev = *(*linuxInputEvent)(unsafe.Pointer(&buf[0]))
+		switch ev.Type {
+		case evAbs:
+			c.tpMu.Lock()
+			tp.HandleAbs(ev.Code, ev.Value)
+			c.tpMu.Unlock()
+		case evKey:
+			isTPBtn := ev.Code == btnLeft || ev.Code == btnRight || ev.Code == btnMiddle || ev.Code == btnTouch
+			isTPTool := ev.Code >= 0x140 && ev.Code <= 0x14f
+			if isTPBtn {
+				remote := c.remoteActive.Load()
+				c.tpMu.Lock()
+				btns := tp.HandleKey(ev.Code, ev.Value, remote)
+				c.tpMu.Unlock()
+				for _, b := range btns {
+					c.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseButton, Button: b.Button, Down: b.Down}})
+				}
+			} else if isKbd && !isTPTool {
+				c.handleKeyEvent(ev)
+			}
+		case evSyn:
+			if ev.Code == synReport {
+				remote := c.remoteActive.Load()
+				scale := detectLinuxCoordScale()
+				c.tpMu.Lock()
+				res := tp.HandleSyn(time.Now().UnixMilli(), remote, scale)
+				c.tpMu.Unlock()
+				if res.DX != 0 || res.DY != 0 || res.WheelDX != 0 || res.WheelDY != 0 {
+					c.flushRelBatch(res.DX, res.DY, res.WheelDX, res.WheelDY)
+				}
+				if remote {
+					for _, b := range res.Buttons {
+						c.emit(CaptureEvent{Kind: CaptureInput, Input: InputEvent{Type: InputMouseButton, Button: b.Button, Down: b.Down}})
+					}
+				}
+			}
 		}
 	}
 }

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -31,14 +33,24 @@ const (
 	relHWheel = 0x06
 	relWheel  = 0x08
 
-	absX = 0x00
-	absY = 0x01
+	absX            = 0x00
+	absY            = 0x01
+	absMTSlot       = 0x2f
+	absMTPositionX  = 0x35
+	absMTPositionY  = 0x36
+	absMTTrackingID = 0x39
 
-	btnLeft   = 0x110
-	btnRight  = 0x111
-	btnMiddle = 0x112
-	btnSide   = 0x113
-	btnExtra  = 0x114
+	btnLeft          = 0x110
+	btnRight         = 0x111
+	btnMiddle        = 0x112
+	btnSide          = 0x113
+	btnExtra         = 0x114
+	btnToolFinger    = 0x145
+	btnTouch         = 0x14a
+	btnToolDoubleTap = 0x14d
+	btnToolTripleTap = 0x14e
+
+	inputPropButtonPad = 0x02
 
 	busVirtual         = 0x06
 	uinputNamePrefix   = "dflink-virtual-"
@@ -71,8 +83,16 @@ func evIocGName(size uintptr) uintptr {
 	return ior('E', 0x06, size)
 }
 
+func evIocGProp(size uintptr) uintptr {
+	return ior('E', 0x09, size)
+}
+
 func evIocGBit(ev uintptr, size uintptr) uintptr {
 	return ior('E', 0x20+ev, size)
+}
+
+func evIocGAbs(abs uintptr) uintptr {
+	return ior('E', 0x40+abs, unsafe.Sizeof(inputAbsInfo{}))
 }
 
 type inputID struct {
@@ -241,47 +261,86 @@ func emitLinuxSyn(f *os.File) error {
 	return emitLinuxEvent(f, evSyn, synReport, 0)
 }
 
+var (
+	linuxScaleCacheMu sync.Mutex
+	linuxScaleVal     float64
+	linuxScaleAt      time.Time
+)
+
+func isLinuxWaylandSession() bool {
+	if strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != "" {
+		return true
+	}
+	return detectLinuxSessionEnv().waylandDisplay != ""
+}
+
+func detectXrandrScreenRect() (Rect, bool) {
+	if os.Getenv("DISPLAY") == "" {
+		return Rect{}, false
+	}
+	xr, err := exec.LookPath("xrandr")
+	if err != nil {
+		return Rect{}, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	out, oerr := exec.CommandContext(ctx, xr, "--current").Output()
+	cancel()
+	if oerr != nil {
+		return Rect{}, false
+	}
+	return parseXrandrCurrent(string(out))
+}
+
+func detectDRMScreenRect() (Rect, bool) {
+	entries, err := os.ReadDir("/sys/class/drm")
+	if err != nil {
+		return Rect{}, false
+	}
+	totalW, maxH := 0, 0
+	for _, e := range entries {
+		if !strings.Contains(e.Name(), "-") {
+			continue
+		}
+		statusBytes, err := os.ReadFile("/sys/class/drm/" + e.Name() + "/status")
+		if err != nil || strings.TrimSpace(string(statusBytes)) != "connected" {
+			continue
+		}
+		modesBytes, err := os.ReadFile("/sys/class/drm/" + e.Name() + "/modes")
+		if err != nil {
+			continue
+		}
+		first := strings.TrimSpace(strings.Split(string(modesBytes), "\n")[0])
+		if w, h, ok := parseWxH(first); ok {
+			totalW += w
+			if h > maxH {
+				maxH = h
+			}
+		}
+	}
+	if totalW > 0 && maxH > 0 {
+		return Rect{X: 0, Y: 0, W: totalW, H: maxH}, true
+	}
+	return Rect{}, false
+}
+
 func detectLinuxScreenRect(cfgW, cfgH int) Rect {
 	if cfgW > 0 && cfgH > 0 {
 		return Rect{X: 0, Y: 0, W: cfgW, H: cfgH}
 	}
-	if os.Getenv("DISPLAY") != "" {
-		if xr, err := exec.LookPath("xrandr"); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			out, oerr := exec.CommandContext(ctx, xr, "--current").Output()
-			cancel()
-			if oerr == nil {
-				if r, ok := parseXrandrCurrent(string(out)); ok {
-					return r
-				}
-			}
+	if !isLinuxWaylandSession() && os.Getenv("DISPLAY") != "" {
+		if r, ok := detectXrandrScreenRect(); ok {
+			return r
 		}
-	}
-	entries, err := os.ReadDir("/sys/class/drm")
-	if err == nil {
-		totalW, maxH := 0, 0
-		for _, e := range entries {
-			if !strings.Contains(e.Name(), "-") {
-				continue
-			}
-			statusBytes, err := os.ReadFile("/sys/class/drm/" + e.Name() + "/status")
-			if err != nil || strings.TrimSpace(string(statusBytes)) != "connected" {
-				continue
-			}
-			modesBytes, err := os.ReadFile("/sys/class/drm/" + e.Name() + "/modes")
-			if err != nil {
-				continue
-			}
-			first := strings.TrimSpace(strings.Split(string(modesBytes), "\n")[0])
-			if w, h, ok := parseWxH(first); ok {
-				totalW += w
-				if h > maxH {
-					maxH = h
-				}
-			}
+		if r, ok := detectDRMScreenRect(); ok {
+			return r
 		}
-		if totalW > 0 && maxH > 0 {
-			return Rect{X: 0, Y: 0, W: totalW, H: maxH}
+	} else {
+		// On Wayland / system services, prefer DRM physical modes over XWayland's 2x logical view.
+		if r, ok := detectDRMScreenRect(); ok {
+			return r
+		}
+		if r, ok := detectXrandrScreenRect(); ok {
+			return r
 		}
 	}
 	return Rect{X: 0, Y: 0, W: 1920, H: 1080}
@@ -307,10 +366,76 @@ func parseXrandrCurrent(out string) (Rect, bool) {
 }
 
 func detectLinuxCoordScale() float64 {
+	linuxScaleCacheMu.Lock()
+	if !linuxScaleAt.IsZero() && time.Since(linuxScaleAt) < 5*time.Second && linuxScaleVal > 0 {
+		v := linuxScaleVal
+		linuxScaleCacheMu.Unlock()
+		return v
+	}
+	linuxScaleCacheMu.Unlock()
+
+	v := detectLinuxCoordScaleUncached()
+	linuxScaleCacheMu.Lock()
+	linuxScaleVal = v
+	linuxScaleAt = time.Now()
+	linuxScaleCacheMu.Unlock()
+	return v
+}
+
+func detectLinuxCoordScaleUncached() float64 {
 	for _, key := range []string{"GDK_SCALE", "QT_SCALE_FACTOR"} {
 		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
 			if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
 				return ClampFloat(v, 0.5, 4.0)
+			}
+		}
+	}
+	if gdbus, err := exec.LookPath("gdbus"); err == nil {
+		sess := detectLinuxSessionEnv()
+		busAddr := strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
+		if busAddr == "" && sess.runtimeDir != "" {
+			sock := filepath.Join(sess.runtimeDir, "bus")
+			if isLiveUnixSocket(sock) {
+				busAddr = "unix:path=" + sock
+			}
+		}
+		if busAddr != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			cmd := exec.CommandContext(ctx, gdbus, "call", "--session",
+				"--dest", "org.gnome.Mutter.DisplayConfig",
+				"--object-path", "/org/gnome/Mutter/DisplayConfig",
+				"--method", "org.gnome.Mutter.DisplayConfig.GetCurrentState")
+			cmd.Env = mergeEnv(os.Environ(), map[string]string{"DBUS_SESSION_BUS_ADDRESS": busAddr})
+			out, oerr := cmd.Output()
+			cancel()
+			if oerr == nil {
+				if v, ok := parseMutterDisplayScale(string(out)); ok {
+					return v
+				}
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if data, rerr := os.ReadFile(filepath.Join(home, ".config", "monitors.xml")); rerr == nil {
+			if v, ok := parseMonitorsXMLScale(data); ok {
+				return v
+			}
+		}
+		if data, rerr := os.ReadFile(filepath.Join(home, ".config", "kdeglobals")); rerr == nil {
+			if v, ok := parseKDEGlobalsScale(data); ok {
+				return v
+			}
+		}
+	}
+	if os.Getenv("DISPLAY") != "" {
+		if xrdb, err := exec.LookPath("xrdb"); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			out, oerr := exec.CommandContext(ctx, xrdb, "-query").Output()
+			cancel()
+			if oerr == nil {
+				if v, ok := parseXftDPIScale(string(out)); ok {
+					return v
+				}
 			}
 		}
 	}
