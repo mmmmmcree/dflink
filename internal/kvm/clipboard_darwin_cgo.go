@@ -94,10 +94,6 @@ func (d *darwinNativeClipboard) WriteText(text string) error {
 	return nil
 }
 
-func macIsFrontmostVSCode() bool {
-	return C.dflinkMacIsFrontmostVSCode() != 0
-}
-
 func (d *darwinNativeClipboard) ReadFiles() ([]string, error) {
 	files, _, err := d.readSnapshot()
 	return files, err
