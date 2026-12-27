@@ -18,6 +18,8 @@ import (
 
 const linuxClipboardTimeout = 1500 * time.Millisecond
 
+var linuxX11Dir = "/tmp/.X11-unix"
+
 type linuxClipboard struct{}
 
 type linuxSessionEnv struct {
@@ -220,7 +222,7 @@ func detectLinuxSessionEnv() linuxSessionEnv {
 			env:            mergeEnv(os.Environ(), overrides),
 		}
 	}
-	display := findLiveX11Display("/tmp/.X11-unix", strings.TrimSpace(os.Getenv("DISPLAY")), os.Getuid())
+	display := findLiveX11Display(linuxX11Dir, strings.TrimSpace(os.Getenv("DISPLAY")), os.Getuid())
 	if display != "" {
 		overrides := map[string]string{"DISPLAY": display}
 		if runtimeDir != "" {

@@ -50,8 +50,37 @@ func TestMergeEnv(t *testing.T) {
 	}
 }
 
+func TestFindLiveX11Display(t *testing.T) {
+	dir := t.TempDir()
+	staleLn, err := net.Listen("unix", filepath.Join(dir, "X0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = staleLn.Close()
+	if got := findLiveX11Display(dir, ":0", os.Getuid()); got != "" {
+		t.Fatalf("expected empty for stale X11 socket, got %q", got)
+	}
+
+	liveLn, err := net.Listen("unix", filepath.Join(dir, "X2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveLn.Close()
+
+	if got := findLiveX11Display(dir, ":0", os.Getuid()); got != ":2" {
+		t.Fatalf("expected fallback to :2, got %q", got)
+	}
+	if got := findLiveX11Display(dir, ":2.0", os.Getuid()); got != ":2" {
+		t.Fatalf("expected preferred :2, got %q", got)
+	}
+}
+
 func TestLinuxClipboardNoopWithoutGraphicalSession(t *testing.T) {
 	emptyDir := t.TempDir()
+	emptyX11 := t.TempDir()
+	oldX11 := linuxX11Dir
+	linuxX11Dir = emptyX11
+	t.Cleanup(func() { linuxX11Dir = oldX11 })
 	t.Setenv("XDG_RUNTIME_DIR", emptyDir)
 	t.Setenv("WAYLAND_DISPLAY", "wayland-99")
 	t.Setenv("DISPLAY", ":99")
