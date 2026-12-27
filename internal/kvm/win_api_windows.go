@@ -23,6 +23,7 @@ var (
 	procGetDC                         = modUser32.NewProc("GetDC")
 	procReleaseDC                     = modUser32.NewProc("ReleaseDC")
 	procGetSystemMetrics              = modUser32.NewProc("GetSystemMetrics")
+	procEnumDisplayMonitors           = modUser32.NewProc("EnumDisplayMonitors")
 	procSetWindowsHookExW             = modUser32.NewProc("SetWindowsHookExW")
 	procUnhookWindowsHookEx           = modUser32.NewProc("UnhookWindowsHookEx")
 	procCallNextHookEx                = modUser32.NewProc("CallNextHookEx")
@@ -285,6 +286,49 @@ func initDPIAwareness() {
 			_, _, _ = procSetProcessDPIAware.Call()
 		}
 	})
+}
+
+var (
+	winEnumMonOnce sync.Once
+	winEnumMonCB   uintptr
+	winEnumMonMu   sync.Mutex
+	winEnumMonAcc  []Rect
+)
+
+func winEnumMonitorProc(_ uintptr, _ uintptr, lprcMonitor uintptr, _ uintptr) uintptr {
+	if lprcMonitor != 0 {
+		var rc winRect
+		_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&rc)), lprcMonitor, unsafe.Sizeof(rc))
+		w := int(rc.Right - rc.Left)
+		h := int(rc.Bottom - rc.Top)
+		if w > 0 && h > 0 {
+			winEnumMonAcc = append(winEnumMonAcc, Rect{
+				X: int(rc.Left),
+				Y: int(rc.Top),
+				W: w,
+				H: h,
+			})
+		}
+	}
+	return 1
+}
+
+// GetMonitorRects returns the bounding rectangle of every active display monitor.
+func GetMonitorRects() []Rect {
+	initDPIAwareness()
+	winEnumMonOnce.Do(func() {
+		winEnumMonCB = syscall.NewCallback(winEnumMonitorProc)
+	})
+	winEnumMonMu.Lock()
+	winEnumMonAcc = winEnumMonAcc[:0]
+	_, _, _ = procEnumDisplayMonitors.Call(0, 0, winEnumMonCB, 0)
+	out := make([]Rect, len(winEnumMonAcc))
+	copy(out, winEnumMonAcc)
+	winEnumMonMu.Unlock()
+	if len(out) == 0 {
+		return []Rect{GetVirtualScreenRect()}
+	}
+	return out
 }
 
 // GetVirtualScreenRect returns the full Windows virtual desktop bounding rectangle.

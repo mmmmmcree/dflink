@@ -41,6 +41,8 @@ type winCapturer struct {
 	stopCh                chan struct{}
 	threadID              uint32
 	boundsPtr             atomic.Pointer[Rect]
+	monitorsPtr           atomic.Pointer[[]Rect]
+	monitorsUpdatedMs     atomic.Int64
 	anchorX               int32
 	anchorY               int32
 	remoteActive          atomic.Bool
@@ -72,6 +74,8 @@ type winCapturer struct {
 	stopped               atomic.Bool
 	stopOnce              sync.Once
 
+	getBounds       func() Rect
+	getMonitors     func() []Rect
 	getClipCursor   func() (Rect, bool)
 	clearClipCursor func()
 	getCursorPos    func() (int, int, bool)
@@ -98,6 +102,8 @@ func NewCapturer() Capturer {
 		stopCh:          make(chan struct{}),
 		done:            make(chan struct{}),
 		selfElevated:    winIsCurrentProcessElevated(),
+		getBounds:       GetVirtualScreenRect,
+		getMonitors:     GetMonitorRects,
 		getClipCursor:   winGetClipCursor,
 		clearClipCursor: winClearClipCursor,
 		getCursorPos:    winGetCursorPos,
@@ -107,6 +113,9 @@ func NewCapturer() Capturer {
 	}
 	b := GetVirtualScreenRect()
 	c.boundsPtr.Store(&b)
+	mons := GetMonitorRects()
+	c.monitorsPtr.Store(&mons)
+	c.monitorsUpdatedMs.Store(time.Now().UnixMilli())
 	c.rawSpeedBits.Store(math.Float64bits(winMouseSpeedMultiplier(winGetMouseSpeed())))
 	return c
 }
@@ -181,11 +190,37 @@ func rawDeltaOpposesEdge(e Edge, dx, dy int) bool {
 	}
 }
 
+func (c *winCapturer) currentMonitors(b Rect, now int64) []Rect {
+	ptr := c.monitorsPtr.Load()
+	if c.getMonitors != nil && (ptr == nil || now-c.monitorsUpdatedMs.Load() >= 2000) {
+		mons := c.getMonitors()
+		if len(mons) > 0 {
+			c.monitorsPtr.Store(&mons)
+			c.monitorsUpdatedMs.Store(now)
+			return mons
+		}
+	}
+	if ptr != nil && len(*ptr) > 0 {
+		return *ptr
+	}
+	return []Rect{b}
+}
+
 func (c *winCapturer) Start(ctx context.Context, onEvent func(CaptureEvent)) error {
 	c.mu.Lock()
 	c.onEvent = onEvent
-	b := GetVirtualScreenRect()
+	b := c.ScreenBounds()
+	if c.getBounds != nil {
+		b = c.getBounds()
+	}
 	c.boundsPtr.Store(&b)
+	if c.getMonitors != nil {
+		mons := c.getMonitors()
+		if len(mons) > 0 {
+			c.monitorsPtr.Store(&mons)
+			c.monitorsUpdatedMs.Store(c.nowMs())
+		}
+	}
 	pm := GetPrimaryMonitorRect()
 	ax, ay := pm.Center()
 	c.anchorX = int32(ax)
@@ -531,31 +566,8 @@ func (c *winCapturer) handleLocalMouseMove(x, y int) {
 		return
 	}
 	mask := c.activeEdgeMask()
-	var hit Edge
-	var overDX, overDY int16
-	// Prioritize strict overshoot across all enabled edges so sliding vertically
-	// along a clamped horizontal boundary (or vice versa) picks the real crossing edge.
-	if HasLeaveEdge(mask, EdgeLeft) && x < b.X {
-		hit = EdgeLeft
-		overDX = clampOvershoot(x - b.X)
-	} else if HasLeaveEdge(mask, EdgeRight) && x > b.X+b.W-1 {
-		hit = EdgeRight
-		overDX = clampOvershoot(x - (b.X + b.W - 1))
-	} else if HasLeaveEdge(mask, EdgeUp) && y < b.Y {
-		hit = EdgeUp
-		overDY = clampOvershoot(y - b.Y)
-	} else if HasLeaveEdge(mask, EdgeDown) && y > b.Y+b.H-1 {
-		hit = EdgeDown
-		overDY = clampOvershoot(y - (b.Y + b.H - 1))
-	} else if HasLeaveEdge(mask, EdgeLeft) && x == b.X && x <= lx {
-		hit = EdgeLeft
-	} else if HasLeaveEdge(mask, EdgeRight) && x == b.X+b.W-1 && x >= lx {
-		hit = EdgeRight
-	} else if HasLeaveEdge(mask, EdgeUp) && y == b.Y && y <= ly {
-		hit = EdgeUp
-	} else if HasLeaveEdge(mask, EdgeDown) && y == b.Y+b.H-1 && y >= ly {
-		hit = EdgeDown
-	}
+	monitors := c.currentMonitors(b, now)
+	hit, norm, overDX, overDY := DetectOuterEdgeHit(monitors, b, mask, x, y, lx, ly, winMaxOvershootPx)
 	if hit == EdgeNone {
 		c.pendingEdge = EdgeNone
 		c.pendingEdgeMs = 0
@@ -569,7 +581,6 @@ func (c *winCapturer) handleLocalMouseMove(x, y int) {
 			return
 		}
 	}
-	norm := b.EdgeNormPos(hit, cx, cy)
 	// Guard 2: require recent physical outward Raw Input so synthetic SetCursorPos warps don't trigger edge switches.
 	// If WH_MOUSE_LL arrived before the queued WM_INPUT message, record a short-lived pending edge.
 	if c.rawInputActive.Load() && c.rawSeenRel.Load() && !c.hasRecentOutwardRawMove(hit, now) {
@@ -626,8 +637,26 @@ func (c *winCapturer) releaseLocalModifiers() {
 }
 
 func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float64) error {
-	b := GetVirtualScreenRect()
+	b := c.ScreenBounds()
+	if c.getBounds != nil {
+		b = c.getBounds()
+	}
 	c.boundsPtr.Store(&b)
+	now := time.Now().UnixMilli()
+	if c.nowMs != nil {
+		now = c.nowMs()
+	}
+	var monitors []Rect
+	if c.getMonitors != nil {
+		monitors = c.getMonitors()
+		if len(monitors) > 0 {
+			c.monitorsPtr.Store(&monitors)
+			c.monitorsUpdatedMs.Store(now)
+		}
+	}
+	if len(monitors) == 0 {
+		monitors = c.currentMonitors(b, now)
+	}
 
 	if active {
 		// Release any modifiers held locally (e.g., Ctrl+Alt during hotkey switch) before swallowing future KeyUps.
@@ -676,7 +705,7 @@ func (c *winCapturer) SetRemoteCapture(active bool, warpEdge Edge, normPos float
 		c.remoteEnterGuardUntil.Store(0)
 		c.cooldownEnd.Store(now + winReturnCooldownMs)
 		if warpEdge != EdgeNone {
-			x, y := b.EdgeEntryPoint(warpEdge, normPos, winEdgeWarpInset)
+			x, y := OuterEdgeEntryPoint(monitors, b, warpEdge, normPos, winEdgeWarpInset)
 			if c.setCursorPos != nil {
 				_ = c.setCursorPos(x, y)
 			} else {

@@ -22,6 +22,7 @@ type winInjector struct {
 	cfgH              int
 	onLeave           func(edge Edge, normPos float64)
 	bounds            Rect
+	monitors          []Rect
 	boundsUpdatedMs   int64
 	leaveMask         uint8
 	swapCmdCtrl       bool
@@ -58,6 +59,7 @@ type winInjector struct {
 	setCursorPos  func(x, y int) bool
 	sendInputs    func(inputs []winInput) uint32
 	getBounds     func() Rect
+	getMonitors   func() []Rect
 	coordScaleFn  func() float64
 	isUIPIBlocked func() bool
 	syncDesktop   func() (switched bool, ok bool)
@@ -81,14 +83,26 @@ func NewInjector(cfgW, cfgH int) Injector {
 		setCursorPos:   winSetCursorPos,
 		sendInputs:     winSendInputs,
 		getBounds:      GetVirtualScreenRect,
+		getMonitors:    GetMonitorRects,
 		coordScaleFn:   GetCoordScale,
 		isUIPIBlocked:  func() bool { return winIsForegroundBlockedByUIPI(elev) },
 		nowMs:          func() int64 { return time.Now().UnixMilli() },
 	}
 	in.syncDesktop = in.syncWinDesktop
 	in.bounds = in.effectiveBounds()
+	in.refreshMonitorsLocked(in.bounds)
 	in.boundsUpdatedMs = in.nowMs()
 	return in
+}
+
+func (in *winInjector) refreshMonitorsLocked(b Rect) {
+	if in.getMonitors != nil {
+		if mons := in.getMonitors(); len(mons) > 0 {
+			in.monitors = mons
+			return
+		}
+	}
+	in.monitors = []Rect{b}
 }
 
 func (in *winInjector) effectiveBounds() Rect {
@@ -145,6 +159,7 @@ func (in *winInjector) ensureDesktopSynced(now int64, force bool) bool {
 		b := in.effectiveBounds()
 		in.mu.Lock()
 		in.bounds = b
+		in.refreshMonitorsLocked(b)
 		in.boundsUpdatedMs = now
 		in.mu.Unlock()
 	}
@@ -207,6 +222,7 @@ func (in *winInjector) Start(_ context.Context, onLeave func(edge Edge, normPos 
 	in.mu.Lock()
 	in.onLeave = onLeave
 	in.bounds = in.effectiveBounds()
+	in.refreshMonitorsLocked(in.bounds)
 	in.boundsUpdatedMs = in.nowMs()
 	in.mu.Unlock()
 	return nil
@@ -222,9 +238,10 @@ func (in *winInjector) Enter(p EnterParams) error {
 	now := in.nowMs()
 	in.ensureDesktopSynced(now, true)
 	b := in.effectiveBounds()
-	x, y := b.EdgeEntryPoint(p.EntryEdge, p.NormPos, winEdgeWarpInset)
 	in.mu.Lock()
 	in.bounds = b
+	in.refreshMonitorsLocked(b)
+	x, y := OuterEdgeEntryPoint(in.monitors, b, p.EntryEdge, p.NormPos, winEdgeWarpInset)
 	in.boundsUpdatedMs = now
 	in.leaveMask = EdgesToMask(p.LeaveEdges)
 	in.swapCmdCtrl = p.SwapCmdCtrl
@@ -301,6 +318,7 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		in.mu.Lock()
 		if now-in.boundsUpdatedMs >= 2000 {
 			in.bounds = in.effectiveBounds()
+			in.refreshMonitorsLocked(in.bounds)
 			in.boundsUpdatedMs = now
 		}
 		b := in.bounds
@@ -380,11 +398,11 @@ func (in *winInjector) Inject(ev InputEvent) error {
 					}
 				}
 			} else {
-				hit := CheckLeaveEdge(in.leaveMask, b, nx, ny)
+				hit, hitNorm := CheckMonitorsLeaveEdge(in.monitors, b, in.leaveMask, in.vx, in.vy, nx, ny)
 				if hit != EdgeNone && in.onLeave != nil {
 					fireLeave = true
 					retEdge = hit
-					leavePos = b.EdgeNormPos(retEdge, int(math.Round(in.vx)), int(math.Round(in.vy)))
+					leavePos = hitNorm
 					onLeave = in.onLeave
 					in.stuckEdge = EdgeNone
 					in.stuckPush = 0
@@ -431,8 +449,7 @@ func (in *winInjector) Inject(ev InputEvent) error {
 		}
 
 		if !fireLeave {
-			in.vx = ClampFloat(nx, float64(b.X), float64(b.X+maxInt(b.W-1, 0)))
-			in.vy = ClampFloat(ny, float64(b.Y), float64(b.Y+maxInt(b.H-1, 0)))
+			in.vx, in.vy = ClampFloatToMonitors(in.monitors, b, in.vx, in.vy, nx, ny)
 			absX, absY = virtualToWinAbs(int(math.Round(in.vx)), int(math.Round(in.vy)), b)
 		}
 		in.mu.Unlock()

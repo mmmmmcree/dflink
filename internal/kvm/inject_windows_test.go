@@ -463,3 +463,45 @@ func TestWinInjectorRetriesSendInputAfterDesktopSwitch(t *testing.T) {
 		t.Fatalf("expected empty LastInputError after retry succeeded, got %q", got)
 	}
 }
+
+func TestWinInjectorAsymmetricDualMonitorEntryAndLeave(t *testing.T) {
+	m1 := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	m2 := Rect{X: 3840, Y: 0, W: 2160, H: 3840}
+	union := Rect{X: 0, Y: 0, W: 6000, H: 3840}
+	mons := []Rect{m1, m2}
+
+	var setX, setY int
+	in, now := newFakeWinInjector(union, 1000,
+		func() (int, int, bool) { return setX, setY, true },
+		func([]winInput) uint32 { return 1 },
+	)
+	in.getMonitors = func() []Rect { return mons }
+	in.setCursorPos = func(x, y int) bool {
+		setX, setY = x, y
+		return true
+	}
+
+	var leftEdge Edge
+	_ = in.Start(context.Background(), func(edge Edge, _ float64) {
+		leftEdge = edge
+	})
+
+	// Enter from Mac (EdgeDown, 0.32) must land on M1 at y=2153, never in dead void.
+	_ = in.Enter(EnterParams{EntryEdge: EdgeDown, NormPos: 0.32, LeaveEdges: []Edge{EdgeDown}})
+	if !rectContainsPoint(m1, setX, setY) || setY != 2153 {
+		t.Fatalf("Enter(EdgeDown, 0.32) landed at (%d,%d), want on M1 at y=2153", setX, setY)
+	}
+
+	// Push down past M1 bottom (Y=2159) -> must leave immediately.
+	*now += winReturnCooldownMs
+	_ = in.Inject(InputEvent{Type: InputMouseMoveRel, DX: 0, DY: 10})
+	if leftEdge != EdgeDown {
+		t.Fatalf("expected leave via EdgeDown at M1 bottom, got %q", leftEdge)
+	}
+
+	// Enter from Ubuntu (EdgeLeft, 0.5) must land at M1 vertical center (y=1080).
+	_ = in.Enter(EnterParams{EntryEdge: EdgeLeft, NormPos: 0.5, LeaveEdges: []Edge{EdgeLeft}})
+	if setX != 6 || setY != 1080 {
+		t.Fatalf("Enter(EdgeLeft, 0.5) landed at (%d,%d), want (6,1080)", setX, setY)
+	}
+}

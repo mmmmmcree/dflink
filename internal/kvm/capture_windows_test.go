@@ -372,3 +372,49 @@ func TestWinCapturerCornerOvershootPriority(t *testing.T) {
 		t.Fatalf("expected EdgeUp with OvershootDY=-15 at corner, got %+v", evs)
 	}
 }
+
+func TestWinCapturerAsymmetricDualMonitorBottomEdgeAndWarp(t *testing.T) {
+	m1 := Rect{X: 0, Y: 0, W: 3840, H: 2160}
+	m2 := Rect{X: 3840, Y: 0, W: 2160, H: 3840}
+	union := Rect{X: 0, Y: 0, W: 6000, H: 3840}
+	mons := []Rect{m1, m2}
+
+	c, now := newTestWinCapturer(union, 1000, func() (Rect, bool) { return union, true })
+	var warpedX, warpedY int
+	c.getBounds = func() Rect { return union }
+	c.getMonitors = func() []Rect { return mons }
+	c.monitorsPtr.Store(&mons)
+	c.monitorsUpdatedMs.Store(*now)
+	c.getPrimaryRect = func() Rect { return m1 }
+	c.setCursorPos = func(x, y int) bool {
+		warpedX, warpedY = x, y
+		return true
+	}
+	c.SetEdgeMask(EdgeBit(EdgeLeft) | EdgeBit(EdgeRight) | EdgeBit(EdgeDown))
+
+	// Internal seam M1 <-> M2 must not trigger EdgeRight.
+	c.handleLocalMouseMove(3830, 1000)
+	*now += 5
+	c.handleLocalMouseMove(3839, 1000)
+	if evs := drainCaptureEvents(c.evCh); len(evs) != 0 {
+		t.Fatalf("internal seam M1->M2 triggered edge hit: %+v", evs)
+	}
+
+	// Bottom edge of primary M1 (Y=2159) must trigger EdgeDown even though union bottom is 3839.
+	*now += 100
+	c.handleLocalMouseMove(1500, 2150)
+	*now += 5
+	c.handleLocalMouseMove(1500, 2159)
+	evs := drainCaptureEvents(c.evCh)
+	if len(evs) != 1 || evs[0].Kind != CaptureEdgeHit || evs[0].Edge != EdgeDown {
+		t.Fatalf("expected EdgeDown at M1 bottom Y=2159, got %+v", evs)
+	}
+
+	// Returning from Mac (EdgeDown, normPos=0.32) must warp onto M1 (Y=2153), never dead void (Y=3833).
+	if err := c.SetRemoteCapture(false, EdgeDown, 0.32); err != nil {
+		t.Fatalf("SetRemoteCapture(false) error: %v", err)
+	}
+	if !rectContainsPoint(m1, warpedX, warpedY) || warpedY != 2153 {
+		t.Fatalf("return warp landed at (%d,%d), want on M1 at y=2153", warpedX, warpedY)
+	}
+}
